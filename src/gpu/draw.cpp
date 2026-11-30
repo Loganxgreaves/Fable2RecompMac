@@ -32,7 +32,7 @@
 
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
-#else
+#elif !defined(EOT_METAL)
 #include <plume_vulkan.h>
 #endif
 
@@ -1791,7 +1791,11 @@ u64 pk_vs_hash_for_diag = 0;
 u64 PulledBufferAddress(VideoState &s, const StreamInfo &st, u64 bytes, const u8 *src, bool preswap) {
   auto &c = pull_mirrors();
   // preswap: the mirror holds the words 8-in-32 swapped (CopyVertexBytes).
-  const VertexMirror *m = GetMirror(s, c, plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::CONSTANT,
+  plume::RenderBufferFlags pull_flags = plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::CONSTANT;
+#if defined(EOT_METAL)
+  pull_flags |= plume::RenderBufferFlag::DEVICE_ADDRESSABLE;
+#endif
+  const VertexMirror *m = GetMirror(s, c, pull_flags,
                                     "pull-mirror", st, 0, bytes, !preswap, preswap ? 0x5A5A5A5A00000000ull : 0);
   if (!m)
     return 0;
@@ -4434,7 +4438,12 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     if (!armed && (readback_vs || (pk.topology == plume::RenderPrimitiveTopology::POINT_LIST &&
                                    REXCVAR_GET(fable2_tess_readback)))) {
       if (!buffer) {
-        buffer = CreateHostBuffer(s.device.get(), plume::RenderBufferDesc::UploadBuffer(4096), "tess-readback");
+        plume::RenderBufferFlags tess_flags = plume::RenderBufferFlag::NONE;
+#if defined(EOT_METAL)
+        tess_flags |= plume::RenderBufferFlag::DEVICE_ADDRESSABLE;
+#endif
+        buffer = CreateHostBuffer(s.device.get(), plume::RenderBufferDesc::UploadBuffer(4096, tess_flags),
+                                  "tess-readback");
         cpu = buffer ? static_cast<f32 *>(buffer->map()) : nullptr;
         gpu_va = buffer ? buffer->getDeviceAddress() : 0;
       }

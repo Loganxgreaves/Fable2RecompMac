@@ -18,6 +18,11 @@ else()
     message(STATUS "fable2: plume from ${FABLE2_PLUME_DIR} (as is, no patches)")
 endif()
 
+option(FABLE2_METAL_BACKEND "Use native Metal backend (plume_metal) instead of Vulkan/MoltenVK" OFF)
+if(FABLE2_METAL_BACKEND)
+    set(PLUME_METAL_SPIRV_CROSS ON CACHE BOOL "" FORCE)
+endif()
+
 set(PLUME_D3D12_AGILITY_SDK_ENABLED OFF CACHE BOOL "" FORCE)
 add_subdirectory("${FABLE2_PLUME_DIR}" "${CMAKE_BINARY_DIR}/plume" EXCLUDE_FROM_ALL)
 # GPU tools (Instruments' shader profiler, Xcode captures) see the guest
@@ -124,7 +129,11 @@ target_include_directories(Fable2 PRIVATE
     "${FABLE2_THIRDPARTY}/renderdoc"
     "${FABLE2_THIRDPARTY}/XenosRecomp/XenosRecomp"
     "${FABLE2_THIRDPARTY}/XenosRecomp/thirdparty/smol-v/source")
-target_compile_definitions(Fable2 PRIVATE FABLE2_NATIVE_RENDERER EOT_MVK NOMINMAX)
+if(FABLE2_METAL_BACKEND)
+    target_compile_definitions(Fable2 PRIVATE FABLE2_NATIVE_RENDERER EOT_METAL NOMINMAX)
+else()
+    target_compile_definitions(Fable2 PRIVATE FABLE2_NATIVE_RENDERER EOT_MVK NOMINMAX)
+endif()
 if(FABLE2_CONSTANT_BUFFERS)
     target_compile_definitions(Fable2 PRIVATE FABLE2_CONSTANT_BUFFERS)
 endif()

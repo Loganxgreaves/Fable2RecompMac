@@ -644,6 +644,9 @@ u64 Mix(u64 a, u64 b) {
 bool MakeArenaChunk(VideoState &s, ArenaChunk &chunk) {
   plume::RenderBufferDesc desc = plume::RenderBufferDesc::UploadBuffer(kArenaChunkBytes);
   desc.flags = plume::RenderBufferFlag::CONSTANT;
+#if defined(EOT_METAL)
+  desc.flags |= plume::RenderBufferFlag::DEVICE_ADDRESSABLE;
+#endif
   chunk.buffer = CreateHostBuffer(s.device.get(), desc, "velocity-history");
   if (!chunk.buffer)
     return false;

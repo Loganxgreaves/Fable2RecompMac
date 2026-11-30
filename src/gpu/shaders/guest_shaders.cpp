@@ -85,7 +85,7 @@ u32 GuestEntryModel(const u8 *bytes, size_t size) {
   return ~0u;
 }
 
-#if defined(EOT_MVK)
+#if defined(EOT_MVK) || defined(EOT_METAL)
 void StrictMathForMetal(std::vector<u8> &spirv) {
   constexpr u32 kOpExtension = 10;
   constexpr u32 kOpEntryPoint = 15;
@@ -684,7 +684,7 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
       EOT_ERROR("[shaders] SMOL-V decode failed for {:016x} ({} bytes)", hash, size);
       decoded.clear();
     }
-#if defined(EOT_MVK)
+#if defined(EOT_MVK) || defined(EOT_METAL)
     StrictMathForMetal(decoded);
 #endif
     bytes = decoded.data();

@@ -23,7 +23,11 @@
 #include <vector>
 
 #include <plume_render_interface.h>
+#if defined(EOT_METAL)
+#include <plume_metal.h>
+#elif !defined(EOT_D3D12)
 #include <plume_vulkan.h>
+#endif
 #include <rex/cvar.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/xenos.h>
@@ -211,6 +215,14 @@ bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
     return false;
 
   TransitionLocked(s, h, plume::RenderTextureLayout::COPY_SOURCE);
+#if defined(EOT_METAL)
+  {
+    const plume::RenderBox box(0, 0, static_cast<int32_t>(h.width), static_cast<int32_t>(h.height), 0, 1);
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::PlacedFootprint(buffer.get(), h.format, h.width, h.height, 1, row / 4, 0),
+        plume::RenderTextureCopyLocation::Subresource(h.texture.get(), 0, 0), 0, 0, 0, &box);
+  }
+#else
   VkBufferImageCopy region{};
   region.bufferOffset = 0;
   region.bufferRowLength = row / 4;
@@ -221,6 +233,7 @@ bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
                          static_cast<plume::VulkanTexture *>(h.texture.get())->vk,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                          static_cast<plume::VulkanBuffer *>(buffer.get())->vk, 1, &region);
+#endif
   s.bound_framebuffer = nullptr;
 
   Pending p;
@@ -314,6 +327,27 @@ void ProbeAfterDrawLocked(VideoState &s, HostTexture *colour, HostTexture *depth
   e.x = std::min(static_cast<u32>(fx * static_cast<float>(width) * scale), 1u << 14);
   e.y = std::min(static_cast<u32>(fy * static_cast<float>(height) * scale), 1u << 14);
   const u64 offset = u64(g_probe.entries.size()) * kProbeStride;
+#if defined(EOT_METAL)
+  auto copy = [&](HostTexture &h, u64 at) {
+    TransitionLocked(s, h, plume::RenderTextureLayout::COPY_SOURCE);
+    const plume::RenderBox box(static_cast<int32_t>(e.x), static_cast<int32_t>(e.y),
+                               static_cast<int32_t>(e.x + 1), static_cast<int32_t>(e.y + 1), 0, 1);
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::PlacedFootprint(g_probe.buffer.get(), h.format, 1, 1, 1, 1, at),
+        plume::RenderTextureCopyLocation::Subresource(h.texture.get(), 0, 0), 0, 0, 0, &box);
+  };
+  if (colour && colour->texture && colour->sampleCount <= 1 && e.x < colour->width && e.y < colour->height &&
+      (colour->format == plume::RenderFormat::R16G16B16A16_FLOAT ||
+       colour->format == plume::RenderFormat::R8G8B8A8_UNORM || colour->format == plume::RenderFormat::B8G8R8A8_UNORM)) {
+    copy(*colour, offset);
+    e.colour = true;
+    e.colourFormat = colour->format;
+  }
+  if (depth && depth->texture && depth->sampleCount <= 1 && e.x < depth->width && e.y < depth->height) {
+    copy(*depth, offset + 8);
+    e.depth = true;
+  }
+#else
   auto *cmd = static_cast<plume::VulkanCommandList *>(s.command_list)->vk;
   auto *buffer = static_cast<plume::VulkanBuffer *>(g_probe.buffer.get())->vk;
   auto copy = [&](HostTexture &h, VkImageAspectFlags aspect, u64 at) {
@@ -337,6 +371,7 @@ void ProbeAfterDrawLocked(VideoState &s, HostTexture *colour, HostTexture *depth
     copy(*depth, VK_IMAGE_ASPECT_DEPTH_BIT, offset + 8);
     e.depth = true;
   }
+#endif
   s.bound_framebuffer = nullptr;
   s.bound_draw_targets_valid = false;
   g_probe.entries.push_back(e);
@@ -364,24 +399,57 @@ void WritebacksSlotRecycledLocked(VideoState &s, u32 slot) {
     const u32 extent = p.pitch * ((p.guestHeight + 31) & ~31u) * 4;
     u8 *dst = mem::readable(p.baseAddress, extent) ? mem::at<u8>(p.baseAddress) : mem::phys<u8>(p.baseAddress);
     if (src && dst && p.rgba8) {
+      const bool exact_int = (p.hostWidth % p.guestWidth == 0) && (p.hostHeight % p.guestHeight == 0);
       const u32 kx = std::max(1u, p.hostWidth / p.guestWidth);
       const u32 ky = std::max(1u, p.hostHeight / p.guestHeight);
       const u32 n = kx * ky;
+      const double sx = static_cast<double>(p.hostWidth) / static_cast<double>(p.guestWidth);
+      const double sy = static_cast<double>(p.hostHeight) / static_cast<double>(p.guestHeight);
+      const double inv_area = 1.0 / (sx * sy);
       u64 total[4] = {};  // the average says whether the game composited a real coat
       for (u32 gy = 0; gy < p.guestHeight; ++gy) {
+        const double fy0 = static_cast<double>(gy) * sy;
+        const double fy1 = static_cast<double>(gy + 1) * sy;
+        const u32 iy0 = std::min(static_cast<u32>(fy0), p.hostHeight - 1);
+        const u32 iy1 = std::min(std::max(iy0 + 1, static_cast<u32>(std::ceil(fy1))), p.hostHeight);
         for (u32 gx = 0; gx < p.guestWidth; ++gx) {
-          u32 sum[4] = {};
-          for (u32 y = 0; y < ky; ++y) {
-            const u8 *row = src + u64(gy * ky + y) * p.rowBytes + u64(gx * kx) * 4;
-            for (u32 x = 0; x < kx; ++x)
-              for (u32 c = 0; c < 4; ++c)
-                sum[c] += row[x * 4 + c];
-          }
           u32 bits = 0;
-          for (u32 c = 0; c < 4; ++c) {
-            const u32 v = (sum[c] + n / 2) / n;
-            bits |= v << ((p.swapRB && c != 1 && c != 3 ? 2 - c : c) * 8);
-            total[c] += v;
+          if (exact_int) {
+            u32 sum[4] = {};
+            for (u32 y = 0; y < ky; ++y) {
+              const u8 *row = src + u64(gy * ky + y) * p.rowBytes + u64(gx * kx) * 4;
+              for (u32 x = 0; x < kx; ++x)
+                for (u32 c = 0; c < 4; ++c)
+                  sum[c] += row[x * 4 + c];
+            }
+            for (u32 c = 0; c < 4; ++c) {
+              const u32 v = (sum[c] + n / 2) / n;
+              bits |= v << ((p.swapRB && c != 1 && c != 3 ? 2 - c : c) * 8);
+              total[c] += v;
+            }
+          } else {
+            const double fx0 = static_cast<double>(gx) * sx;
+            const double fx1 = static_cast<double>(gx + 1) * sx;
+            const u32 ix0 = std::min(static_cast<u32>(fx0), p.hostWidth - 1);
+            const u32 ix1 = std::min(std::max(ix0 + 1, static_cast<u32>(std::ceil(fx1))), p.hostWidth);
+            double sum[4] = {};
+            for (u32 iy = iy0; iy < iy1; ++iy) {
+              const double wy = std::min(static_cast<double>(iy + 1), fy1) -
+                                std::max(static_cast<double>(iy), fy0);
+              const u8 *row = src + u64(iy) * p.rowBytes;
+              for (u32 ix = ix0; ix < ix1; ++ix) {
+                const double w = wy * (std::min(static_cast<double>(ix + 1), fx1) -
+                                       std::max(static_cast<double>(ix), fx0));
+                const u8 *px = row + u64(ix) * 4;
+                for (u32 c = 0; c < 4; ++c)
+                  sum[c] += w * static_cast<double>(px[c]);
+              }
+            }
+            for (u32 c = 0; c < 4; ++c) {
+              const u32 v = static_cast<u32>(std::clamp(std::lround(sum[c] * inv_area), 0l, 255l));
+              bits |= v << ((p.swapRB && c != 1 && c != 3 ? 2 - c : c) * 8);
+              total[c] += v;
+            }
           }
           bits = Swap(bits, p.endian);
           const u32 offset = p.tiled
@@ -397,21 +465,49 @@ void WritebacksSlotRecycledLocked(VideoState &s, u32 slot) {
                p.guestWidth, p.guestHeight, p.baseAddress, total[0] / texels, total[1] / texels,
                total[2] / texels, total[3] / texels, p.swapRB ? ", stored as argb" : "");
     } else if (src && dst) {
+      const bool exact_int = (p.hostWidth % p.guestWidth == 0) && (p.hostHeight % p.guestHeight == 0);
       const u32 kx = std::max(1u, p.hostWidth / p.guestWidth);
       const u32 ky = std::max(1u, p.hostHeight / p.guestHeight);
       const float inv = 1.0f / static_cast<float>(kx * ky);
+      const double sx = static_cast<double>(p.hostWidth) / static_cast<double>(p.guestWidth);
+      const double sy = static_cast<double>(p.hostHeight) / static_cast<double>(p.guestHeight);
+      const double inv_area = 1.0 / (sx * sy);
       float vmin = 1e30f, vmax = -1e30f;
       double vsum = 0.0;
       for (u32 gy = 0; gy < p.guestHeight; ++gy) {
+        const double fy0 = static_cast<double>(gy) * sy;
+        const double fy1 = static_cast<double>(gy + 1) * sy;
+        const u32 iy0 = std::min(static_cast<u32>(fy0), p.hostHeight - 1);
+        const u32 iy1 = std::min(std::max(iy0 + 1, static_cast<u32>(std::ceil(fy1))), p.hostHeight);
         for (u32 gx = 0; gx < p.guestWidth; ++gx) {
-          float sum = 0.0f;
-          for (u32 y = 0; y < ky; ++y) {
-            const float *row =
-                reinterpret_cast<const float *>(src + u64(gy * ky + y) * p.rowBytes) + gx * kx;
-            for (u32 x = 0; x < kx; ++x)
-              sum += row[x];
+          float v = 0.0f;
+          if (exact_int) {
+            float sum = 0.0f;
+            for (u32 y = 0; y < ky; ++y) {
+              const float *row =
+                  reinterpret_cast<const float *>(src + u64(gy * ky + y) * p.rowBytes) + gx * kx;
+              for (u32 x = 0; x < kx; ++x)
+                sum += row[x];
+            }
+            v = sum * inv;
+          } else {
+            const double fx0 = static_cast<double>(gx) * sx;
+            const double fx1 = static_cast<double>(gx + 1) * sx;
+            const u32 ix0 = std::min(static_cast<u32>(fx0), p.hostWidth - 1);
+            const u32 ix1 = std::min(std::max(ix0 + 1, static_cast<u32>(std::ceil(fx1))), p.hostWidth);
+            double sum = 0.0;
+            for (u32 iy = iy0; iy < iy1; ++iy) {
+              const double wy = std::min(static_cast<double>(iy + 1), fy1) -
+                                std::max(static_cast<double>(iy), fy0);
+              const float *row = reinterpret_cast<const float *>(src + u64(iy) * p.rowBytes);
+              for (u32 ix = ix0; ix < ix1; ++ix) {
+                const double w = wy * (std::min(static_cast<double>(ix + 1), fx1) -
+                                       std::max(static_cast<double>(ix), fx0));
+                sum += w * static_cast<double>(row[ix]);
+              }
+            }
+            v = static_cast<float>(sum * inv_area);
           }
-          const float v = sum * inv;
           vmin = std::min(vmin, v);
           vmax = std::max(vmax, v);
           vsum += v;

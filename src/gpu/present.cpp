@@ -21,6 +21,8 @@
 #include <unordered_map>
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
+#elif defined(EOT_METAL)
+#include <plume_metal.h>
 #else
 #include <plume_vulkan.h>
 #endif
@@ -136,7 +138,10 @@ bool HandleResize(VideoState &s) {
     }
   }
 
-#if !defined(EOT_D3D12)
+#if defined(EOT_METAL)
+  if (auto *mtl_queue = static_cast<plume::MetalCommandQueue *>(s.queue.get()))
+    mtl_queue->waitIdle();
+#elif !defined(EOT_D3D12)
   auto *vk_queue = static_cast<plume::VulkanCommandQueue *>(s.queue.get());
   VkResult idle_result = VK_ERROR_DEVICE_LOST;
   if (vk_queue && vk_queue->queue) {
@@ -1091,7 +1096,9 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   QueriesBeforeSubmitLocked(s);
   FlushGeometryStaging(s);
   GpuTimingFrameEnd(cmd);
-#if !defined(EOT_D3D12)
+#if defined(EOT_METAL)
+  plume::MetalCommandList::lazyClearsEndFrame();
+#elif !defined(EOT_D3D12)
   plume::VulkanCommandList::lazyClearsEndFrame();
 #endif
   s.command_lists[cur]->end();

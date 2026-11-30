@@ -19,6 +19,8 @@
 #include <plume_render_interface.h>
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
+#elif defined(EOT_METAL)
+#include <plume_metal.h>
 #else
 #include <plume_vulkan.h>
 #endif
@@ -47,7 +49,7 @@ namespace eot::gpu {
 
 namespace {
 
-constexpr u32 kQueryCount = g_mvk ? 4096 : 8192;
+constexpr u32 kQueryCount = (g_mvk || g_metal) ? 4096 : 8192;
 
 struct SlotTiming {
   std::unique_ptr<plume::RenderQueryPool> pool;
@@ -82,6 +84,9 @@ bool ReadbackIsMappable(plume::RenderQueryPool *pool) {
   if (!readback || !readback->map())
     return false;
   readback->unmap();
+#elif defined(EOT_METAL)
+  auto *mtl_pool = static_cast<plume::MetalQueryPool *>(pool);
+  return mtl_pool && mtl_pool->sampleBuffer != nullptr;
 #else
   (void)pool;
 #endif
@@ -262,7 +267,7 @@ void GpuTimingCollect(VideoState &s, u32 slot) {
     g_supported = false;
     return;
   }
-#if defined(EOT_D3D12)
+#if defined(EOT_D3D12) || defined(EOT_METAL)
   st.pool->queryResults();
   const u64 *r = st.pool->getResults();
   const size_t n = std::min<size_t>(st.journal.size(), st.pool->getCount());

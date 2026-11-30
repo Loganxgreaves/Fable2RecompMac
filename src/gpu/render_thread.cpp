@@ -29,7 +29,9 @@
 #include "gpu/surfaces.h"
 #include "gpu/textures.h"
 
-#if !defined(EOT_D3D12)
+#if defined(EOT_METAL)
+#include <plume_metal.h>
+#elif !defined(EOT_D3D12)
 #include <plume_vulkan.h>
 #endif
 
@@ -324,7 +326,10 @@ void DepthPrerun(VideoState &s, Queue &q, u64 head) {
   float known_depth = 0.0f;
   uint32_t known_stencil = 0;
   bool known_clear = false;
-#if !defined(EOT_D3D12)
+#if defined(EOT_METAL)
+  known_clear = dimg && dimg->valid() && !pending_clear && REXCVAR_GET(fable2_zpass_reclear) &&
+                plume::MetalCommandList::pendingWholeDepthClear(dimg->texture.get(), &known_depth, &known_stencil);
+#elif !defined(EOT_D3D12)
   known_clear = dimg && dimg->valid() && !pending_clear && REXCVAR_GET(fable2_zpass_reclear) &&
                 plume::VulkanCommandList::pendingWholeDepthClear(dimg->texture.get(), &known_depth, &known_stencil);
 #endif

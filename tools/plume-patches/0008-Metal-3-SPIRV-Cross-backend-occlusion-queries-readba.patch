@@ -1,0 +1,1704 @@
+From e9014fcb56314b0bf14c11f08255daddec33480f Mon Sep 17 00:00:00 2001
+From: Mark <14371969+malfunctionAI@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:51:39 +0200
+Subject: [PATCH] Metal 3 SPIRV-Cross backend, occlusion queries, readback, and
+ TBDR fixes
+
+---
+ CMakeLists.txt        |  50 ++-
+ plume_metal.cpp       | 740 +++++++++++++++++++++++++++++++++++-------
+ plume_metal.h         |  42 ++-
+ plume_metal_spirv.cpp | 130 ++++++++
+ plume_metal_spirv.h   |  16 +
+ 5 files changed, 860 insertions(+), 118 deletions(-)
+ create mode 100644 plume_metal_spirv.cpp
+ create mode 100644 plume_metal_spirv.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1cbc506..7f5d61e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,6 +20,7 @@ include(CMakeDependentOption)
+ cmake_dependent_option(PLUME_SDL_VULKAN_ENABLED "Enable SDL Vulkan integration" OFF IS_LINUX OFF)
+ cmake_dependent_option(PLUME_D3D12_AGILITY_SDK_ENABLED "Enable D3D12 Agility SDK" OFF WIN32 OFF)
+ cmake_dependent_option(PLUME_APPLE_RETINA_ENABLED "Enable Apple Retina display support" ON APPLE ON)
++option(PLUME_METAL_SPIRV_CROSS "Enable SPIR-V to MSL compilation via SPIRV-Cross on Apple platforms" OFF)
+ option(PLUME_BUILD_EXAMPLES "Build example applications" OFF)
+ 
+ # Windows-specific definitions
+@@ -67,6 +68,12 @@ if(APPLE)
+         plume_apple.mm
+         plume_apple.h
+     )
++    if(PLUME_METAL_SPIRV_CROSS)
++        list(APPEND PLUME_SOURCES
++            plume_metal_spirv.cpp
++            plume_metal_spirv.h
++        )
++    endif()
+ elseif(WIN32)
+     list(APPEND PLUME_SOURCES
+         plume_d3d12.cpp
+@@ -111,9 +118,50 @@ if(APPLE)
+         target_compile_definitions(plume PRIVATE PLUME_APPLE_RETINA_ENABLED)
+     endif()
+ 
+-    target_include_directories(plume PRIVATE
++    target_include_directories(plume PUBLIC
+         ${CMAKE_CURRENT_SOURCE_DIR}/contrib/metal-cpp
+     )
++
++    if(PLUME_METAL_SPIRV_CROSS)
++        find_path(PLUME_SPIRV_CROSS_INCLUDE_DIR
++            NAMES spirv_msl.hpp
++            HINTS
++                "${SPIRV_CROSS_ROOT}/include/spirv_cross"
++                "${SPIRV_CROSS_ROOT}/include"
++                ENV SPIRV_CROSS_ROOT
++            PATH_SUFFIXES spirv_cross include/spirv_cross
++            PATHS /opt/homebrew/include /usr/local/include
++        )
++        find_library(PLUME_SPIRV_CROSS_MSL_LIB
++            NAMES spirv-cross-msl
++            HINTS "${SPIRV_CROSS_ROOT}/lib" ENV SPIRV_CROSS_ROOT
++            PATH_SUFFIXES lib
++            PATHS /opt/homebrew/lib /usr/local/lib
++        )
++        find_library(PLUME_SPIRV_CROSS_GLSL_LIB
++            NAMES spirv-cross-glsl
++            HINTS "${SPIRV_CROSS_ROOT}/lib" ENV SPIRV_CROSS_ROOT
++            PATH_SUFFIXES lib
++            PATHS /opt/homebrew/lib /usr/local/lib
++        )
++        find_library(PLUME_SPIRV_CROSS_CORE_LIB
++            NAMES spirv-cross-core
++            HINTS "${SPIRV_CROSS_ROOT}/lib" ENV SPIRV_CROSS_ROOT
++            PATH_SUFFIXES lib
++            PATHS /opt/homebrew/lib /usr/local/lib
++        )
++        if(NOT PLUME_SPIRV_CROSS_INCLUDE_DIR OR NOT PLUME_SPIRV_CROSS_MSL_LIB OR NOT PLUME_SPIRV_CROSS_GLSL_LIB OR NOT PLUME_SPIRV_CROSS_CORE_LIB)
++            message(FATAL_ERROR "PLUME_METAL_SPIRV_CROSS requires spirv-cross (e.g. `brew install spirv-cross` or set SPIRV_CROSS_ROOT)")
++        endif()
++
++        target_compile_definitions(plume PUBLIC PLUME_METAL_SPIRV_CROSS_ENABLED)
++        target_include_directories(plume PRIVATE ${PLUME_SPIRV_CROSS_INCLUDE_DIR})
++        target_link_libraries(plume PUBLIC
++            ${PLUME_SPIRV_CROSS_MSL_LIB}
++            ${PLUME_SPIRV_CROSS_GLSL_LIB}
++            ${PLUME_SPIRV_CROSS_CORE_LIB}
++        )
++    endif()
+ endif()
+ 
+ # Add examples if requested
+diff --git a/plume_metal.cpp b/plume_metal.cpp
+index 267fa69..63c1620 100644
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -18,6 +18,9 @@
+ #include <mutex>
+ 
+ #include "plume_metal.h"
++#ifdef PLUME_METAL_SPIRV_CROSS_ENABLED
++#include "plume_metal_spirv.h"
++#endif
+ 
+ extern "C" {
+     void *objc_autoreleasePoolPush(void);
+@@ -108,7 +111,7 @@ namespace plume {
+             bottom - top
+         };
+ 
+-        if (!targetFramebuffer || targetFramebuffer->colorAttachments.empty()) {
++        if (!targetFramebuffer) {
+             // No need to clamp
+             return clampedRect;
+         }
+@@ -126,11 +129,26 @@ namespace plume {
+             }
+         }
+ 
++        if (targetFramebuffer->depthAttachment.format != RenderFormat::UNKNOWN) {
++            if (const auto texture = targetFramebuffer->depthAttachment.getTexture()) {
++                maxWidth = std::min(static_cast<NS::UInteger>(maxWidth), texture->width());
++                maxHeight = std::min(static_cast<NS::UInteger>(maxHeight), texture->height());
++                hasAttachments = true;
++            }
++        }
++
+         // If no valid attachments found, return original rect
+         if (!hasAttachments) {
+             return clampedRect;
+         }
+ 
++        if (clampedRect.x > maxWidth) {
++            clampedRect.x = maxWidth;
++        }
++        if (clampedRect.y > maxHeight) {
++            clampedRect.y = maxHeight;
++        }
++
+         // Clamp width and height to fit within the render target
+         if (clampedRect.x + clampedRect.width > maxWidth) {
+             clampedRect.width = maxWidth > clampedRect.x ? maxWidth - clampedRect.x : 0;
+@@ -479,6 +497,7 @@ namespace plume {
+             case RenderFormat::R16G16B16A16_UNORM:
+                 return MTL::VertexFormatUShort4Normalized;
+             case RenderFormat::R16G16B16A16_UINT:
++            case RenderFormat::R16G16B16A16_USCALED:
+                 return MTL::VertexFormatUShort4;
+             case RenderFormat::R16G16B16A16_SNORM:
+                 return MTL::VertexFormatShort4Normalized;
+@@ -496,16 +515,19 @@ namespace plume {
+             case RenderFormat::B8G8R8A8_UNORM:
+                 return MTL::VertexFormatUChar4Normalized_BGRA;
+             case RenderFormat::R8G8B8A8_UINT:
++            case RenderFormat::R8G8B8A8_USCALED:
+                 return MTL::VertexFormatUChar4;
+             case RenderFormat::R8G8B8A8_SNORM:
+                 return MTL::VertexFormatChar4Normalized;
+             case RenderFormat::R8G8B8A8_SINT:
++            case RenderFormat::R8G8B8A8_SSCALED:
+                 return MTL::VertexFormatChar4;
+             case RenderFormat::R16G16_FLOAT:
+                 return MTL::VertexFormatHalf2;
+             case RenderFormat::R16G16_UNORM:
+                 return MTL::VertexFormatUShort2Normalized;
+             case RenderFormat::R16G16_UINT:
++            case RenderFormat::R16G16_USCALED:
+                 return MTL::VertexFormatUShort2;
+             case RenderFormat::R16G16_SNORM:
+                 return MTL::VertexFormatShort2Normalized;
+@@ -521,29 +543,39 @@ namespace plume {
+             case RenderFormat::R8G8_UNORM:
+                 return MTL::VertexFormatUChar2Normalized;
+             case RenderFormat::R8G8_UINT:
++            case RenderFormat::R8G8_USCALED:
+                 return MTL::VertexFormatUChar2;
+             case RenderFormat::R8G8_SNORM:
+                 return MTL::VertexFormatChar2Normalized;
+             case RenderFormat::R8G8_SINT:
++            case RenderFormat::R8G8_SSCALED:
+                 return MTL::VertexFormatChar2;
+             case RenderFormat::R16_FLOAT:
+                 return MTL::VertexFormatHalf;
+             case RenderFormat::R16_UNORM:
+                 return MTL::VertexFormatUShortNormalized;
+             case RenderFormat::R16_UINT:
++            case RenderFormat::R16_USCALED:
+                 return MTL::VertexFormatUShort;
+             case RenderFormat::R16_SNORM:
+                 return MTL::VertexFormatShortNormalized;
+             case RenderFormat::R16_SINT:
++            case RenderFormat::R16_SSCALED:
+                 return MTL::VertexFormatShort;
+             case RenderFormat::R8_UNORM:
+                 return MTL::VertexFormatUCharNormalized;
+             case RenderFormat::R8_UINT:
++            case RenderFormat::R8_USCALED:
+                 return MTL::VertexFormatUChar;
+             case RenderFormat::R8_SNORM:
+                 return MTL::VertexFormatCharNormalized;
+             case RenderFormat::R8_SINT:
++            case RenderFormat::R8_SSCALED:
+                 return MTL::VertexFormatChar;
++            case RenderFormat::A2B10G10R10_UNORM_PACK32:
++                return MTL::VertexFormatUInt1010102Normalized;
++            case RenderFormat::A2B10G10R10_SNORM_PACK32:
++                return MTL::VertexFormatInt1010102Normalized;
+             default:
+                 assert(false && "Unsupported vertex format.");
+                 return MTL::VertexFormatInvalid;
+@@ -858,7 +890,7 @@ namespace plume {
+     }
+ 
+     MTL::ResourceOptions mapResourceOption(RenderHeapType heapType) {
+-        const MTL::ResourceOptions commonOptions = MTL::ResourceHazardTrackingModeUntracked | MTL::ResourceCPUCacheModeDefaultCache;
++        const MTL::ResourceOptions commonOptions = MTL::ResourceHazardTrackingModeTracked | MTL::ResourceCPUCacheModeDefaultCache;
+         switch (heapType) {
+             case RenderHeapType::DEFAULT:
+                 return commonOptions | MTL::ResourceStorageModePrivate;
+@@ -919,18 +951,26 @@ namespace plume {
+         return usage;
+     }
+ 
+-    MTL::TextureUsage mapTextureUsage(RenderTextureFlags flags) {
++    MTL::TextureUsage mapTextureUsage(RenderTextureFlags flags, uint32_t sampleCount, RenderFormat format) {
++        (void)format;
+         MTL::TextureUsage usage = MTL::TextureUsageShaderRead;
+ 
+-        if (flags & RenderTextureFlag::RENDER_TARGET)
+-            usage |= MTL::TextureUsageRenderTarget;
+-
+-        if (flags & RenderTextureFlag::DEPTH_TARGET)
++        const bool isRT = (flags & RenderTextureFlag::RENDER_TARGET) != 0;
++        const bool isDS = (flags & RenderTextureFlag::DEPTH_TARGET) != 0;
++        if (isRT || isDS)
+             usage |= MTL::TextureUsageRenderTarget;
+ 
+         if (flags & RenderTextureFlag::UNORDERED_ACCESS)
+             usage |= MTL::TextureUsageShaderWrite;
+ 
++        // 1x textures (including 1x render targets and depth mirrors) can be sampled through
++        // swizzled MTLTextureViews, which require PixelFormatView on Apple Silicon to avoid
++        // DCC lossless-compression metadata corruption. MSAA textures (sampleCount > 1) are
++        // never swizzled or format-reinterpreted, so omitting PixelFormatView enables full
++        // lossless framebuffer compression (DCC) on 2x MSAA HDR color and depth buffers.
++        if (sampleCount <= 1)
++            usage |= MTL::TextureUsagePixelFormatView;
++
+         return usage;
+     }
+ 
+@@ -1029,9 +1069,12 @@ namespace plume {
+         for (uint32_t i = 0; i < desc.descriptorRangesCount; i++) {
+             const RenderDescriptorRange &range = desc.descriptorRanges[i];
+             uint32_t indexBase = uint32_t(descriptorIndexBases.size());
++            const uint32_t count = (desc.lastRangeIsBoundless && i == desc.descriptorRangesCount - 1)
++                ? std::max(range.count, std::max(desc.boundlessRangeSize, 1u))
++                : range.count;
+ 
+-            descriptorIndexBases.resize(descriptorIndexBases.size() + range.count, indexBase);
+-            descriptorBindingIndices.resize(descriptorBindingIndices.size() + range.count, range.binding);
++            descriptorIndexBases.resize(descriptorIndexBases.size() + count, indexBase);
++            descriptorBindingIndices.resize(descriptorBindingIndices.size() + count, range.binding);
+         }
+ 
+         // Sort ranges by binding due to how spirv-cross orders them
+@@ -1115,7 +1158,7 @@ namespace plume {
+             MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
+             argumentDesc->setDataType(mapDataType(lastRange.type));
+             argumentDesc->setIndex(lastRange.binding);
+-            argumentDesc->setArrayLength(device->capabilities.maxTextureSize);
++            argumentDesc->setArrayLength(std::max(lastRange.count, std::max(desc.boundlessRangeSize, 1u)));
+ 
+             if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
+                 argumentDesc->setTextureType(MTL::TextureType2D);
+@@ -1258,11 +1301,7 @@ namespace plume {
+         descriptor->setArrayLength(desc.arraySize);
+         descriptor->setSampleCount(desc.multisampling.sampleCount);
+ 
+-        MTL::TextureUsage usage = mapTextureUsage(desc.flags);
+-        // Add shader write usage if this texture might be used as a resolve target
+-        if (desc.multisampling.sampleCount == 1 && (usage & MTL::TextureUsageRenderTarget)) {
+-            usage |= MTL::TextureUsageShaderWrite;
+-        }
++        MTL::TextureUsage usage = mapTextureUsage(desc.flags, desc.multisampling.sampleCount, desc.format);
+         descriptor->setUsage(usage);
+ 
+         this->mtl = device->mtl->newTexture(descriptor);
+@@ -1302,14 +1341,39 @@ namespace plume {
+ 
+         const uint32_t mipLevels = std::min(desc.mipLevels, texture->desc.mipLevels - desc.mipSlice);
+         const uint32_t arraySize = std::min(desc.arraySize, texture->desc.arraySize - desc.arrayIndex);
+-
+-        this->texture = texture->mtl->newTextureView(
+-            mapPixelFormat(desc.format),
+-            mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize),
+-            { desc.mipSlice, mipLevels },
+-            { desc.arrayIndex, arraySize },
+-            mapTextureSwizzleChannels(desc.componentMapping)
+-        );
++        const MTL::PixelFormat viewFmt = mapPixelFormat(desc.format);
++        const MTL::TextureType viewType = mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize);
++        const MTL::TextureSwizzleChannels swizzle = mapTextureSwizzleChannels(desc.componentMapping);
++        const bool identitySwizzle =
++            swizzle.red == MTL::TextureSwizzleRed &&
++            swizzle.green == MTL::TextureSwizzleGreen &&
++            swizzle.blue == MTL::TextureSwizzleBlue &&
++            swizzle.alpha == MTL::TextureSwizzleAlpha;
++        const bool sameFormat = (viewFmt == texture->mtl->pixelFormat());
++
++        if (sameFormat && identitySwizzle) {
++            if (viewType == texture->mtl->textureType() &&
++                desc.mipSlice == 0 && mipLevels == texture->desc.mipLevels &&
++                desc.arrayIndex == 0 && arraySize == texture->desc.arraySize) {
++                this->texture = texture->mtl;
++                this->texture->retain();
++            } else {
++                this->texture = texture->mtl->newTextureView(
++                    viewFmt,
++                    viewType,
++                    { desc.mipSlice, mipLevels },
++                    { desc.arrayIndex, arraySize }
++                );
++            }
++        } else {
++            this->texture = texture->mtl->newTextureView(
++                viewFmt,
++                viewType,
++                { desc.mipSlice, mipLevels },
++                { desc.arrayIndex, arraySize },
++                swizzle
++            );
++        }
+     }
+ 
+     MetalTextureView::~MetalTextureView() {
+@@ -1355,11 +1419,48 @@ namespace plume {
+         assert(device != nullptr);
+         assert(data != nullptr);
+         assert(size > 0);
++#ifdef PLUME_METAL_SPIRV_CROSS_ENABLED
++        assert(format == RenderShaderFormat::METAL || format == RenderShaderFormat::SPIRV);
++#else
+         assert(format == RenderShaderFormat::METAL);
++#endif
+ 
+         this->format = format;
+ 
+         MetalAutoreleasePool releasePool;
++
++#ifdef PLUME_METAL_SPIRV_CROSS_ENABLED
++        if (format == RenderShaderFormat::SPIRV) {
++            std::string mslSource;
++            std::string mslEntryPoint;
++            std::string spirvError;
++            if (!CompileSpirvToMsl(data, size, entryPointName, mslSource, mslEntryPoint, spirvError)) {
++                fprintf(stderr, "SPIRV-Cross failed to compile SPIR-V to MSL: %s.\n", spirvError.c_str());
++                return;
++            }
++
++            functionName = NS::String::string(mslEntryPoint.c_str(), NS::UTF8StringEncoding);
++            functionName->retain();
++
++            MTL::CompileOptions *compileOptions = MTL::CompileOptions::alloc()->init();
++            compileOptions->setLanguageVersion(MTL::LanguageVersion3_0);
++            compileOptions->setPreserveInvariance(true);
++            compileOptions->setFastMathEnabled(true);
++
++            NS::Error *error = nullptr;
++            NS::String *nsSource = NS::String::string(mslSource.c_str(), NS::UTF8StringEncoding);
++            library = device->mtl->newLibrary(nsSource, compileOptions, &error);
++            compileOptions->release();
++
++            if (library == nullptr) {
++                fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n",
++                        error ? error->localizedDescription()->utf8String() : "unknown");
++                return;
++            }
++            return;
++        }
++#endif
++
+         functionName = (entryPointName != nullptr) ? NS::String::string(entryPointName, NS::UTF8StringEncoding) : MTLSTR("");
+         functionName->retain();
+ 
+@@ -1367,16 +1468,20 @@ namespace plume {
+         const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
+         library = device->mtl->newLibrary(dispatchData, &error);
+ 
+-        if (error != nullptr) {
+-            fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n", error->localizedDescription()->utf8String());
++        if (library == nullptr && error != nullptr) {
++            fprintf(stderr, "MTLDevice newLibraryWithData: failed with error %s.\n", error->localizedDescription()->utf8String());
+             return;
+         }
+     }
+ 
+     MetalShader::~MetalShader() {
+         MetalAutoreleasePool releasePool;
+-        functionName->release();
+-        library->release();
++        if (functionName != nullptr) {
++            functionName->release();
++        }
++        if (library != nullptr) {
++            library->release();
++        }
+ 
+         if (debugName != nullptr) {
+             debugName->release();
+@@ -1392,10 +1497,15 @@ namespace plume {
+         debugName = NS::String::string(name.c_str(), NS::UTF8StringEncoding);
+         debugName->retain();
+ 
+-        library->setLabel(debugName);
++        if (library != nullptr) {
++            library->setLabel(debugName);
++        }
+     }
+ 
+     MTL::Function* MetalShader::createFunction(const RenderSpecConstant *specConstants, const uint32_t specConstantsCount) const {
++        if (library == nullptr || functionName == nullptr) {
++            return nullptr;
++        }
+         MTL::FunctionConstantValues *values = MTL::FunctionConstantValues::alloc()->init();
+         if (specConstants != nullptr) {
+             for (uint32_t i = 0; i < specConstantsCount; i++) {
+@@ -1433,8 +1543,8 @@ namespace plume {
+         descriptor->setSAddressMode(mapSamplerAddressMode(desc.addressU));
+         descriptor->setTAddressMode(mapSamplerAddressMode(desc.addressV));
+         descriptor->setRAddressMode(mapSamplerAddressMode(desc.addressW));
+-        descriptor->setMaxAnisotropy(desc.maxAnisotropy);
+-        descriptor->setCompareFunction(mapCompareFunction(desc.comparisonFunc));
++        descriptor->setMaxAnisotropy(desc.anisotropyEnabled ? std::clamp(desc.maxAnisotropy, 1u, 16u) : 1u);
++        descriptor->setCompareFunction(desc.comparisonEnabled ? mapCompareFunction(desc.comparisonFunc) : MTL::CompareFunctionNever);
+         descriptor->setLodMinClamp(desc.minLOD);
+         descriptor->setLodMaxClamp(desc.maxLOD);
+         descriptor->setBorderColor(mapSamplerBorderColor(desc.borderColor));
+@@ -1473,6 +1583,10 @@ namespace plume {
+ 
+         MTL::ComputePipelineDescriptor *descriptor = MTL::ComputePipelineDescriptor::alloc()->init();
+         MTL::Function *function = computeShader->createFunction(desc.specConstants, desc.specConstantsCount);
++        if (function == nullptr) {
++            descriptor->release();
++            return;
++        }
+         descriptor->setComputeFunction(function);
+         descriptor->setLabel(computeShader->functionName);
+ 
+@@ -1483,9 +1597,8 @@ namespace plume {
+         state.threadGroupSizeY = desc.threadGroupSizeY;
+         state.threadGroupSizeZ = desc.threadGroupSizeZ;
+ 
+-        if (error != nullptr) {
++        if (state.pipelineState == nullptr && error != nullptr) {
+             fprintf(stderr, "MTLDevice newComputePipelineStateWithDescriptor: failed with error %s.\n", error->localizedDescription()->utf8String());
+-            return;
+         }
+ 
+         // Release resources
+@@ -1516,7 +1629,11 @@ namespace plume {
+ 
+         MetalAutoreleasePool releasePool;
+         MTL::RenderPipelineDescriptor *descriptor = MTL::RenderPipelineDescriptor::alloc()->init();
+-        descriptor->setInputPrimitiveTopology(mapPrimitiveTopologyClass(desc.primitiveTopology));
++        if (desc.primitiveTopology == RenderPrimitiveTopology::POINT_LIST) {
++            descriptor->setInputPrimitiveTopology(MTL::PrimitiveTopologyClassPoint);
++        } else {
++            descriptor->setInputPrimitiveTopology(MTL::PrimitiveTopologyClassUnspecified);
++        }
+         descriptor->setRasterSampleCount(desc.multisampling.sampleCount);
+         descriptor->setAlphaToCoverageEnabled(desc.alphaToCoverageEnabled);
+         descriptor->setDepthAttachmentPixelFormat(mapPixelFormat(desc.depthTargetFormat));
+@@ -1529,6 +1646,10 @@ namespace plume {
+         const MetalShader *metalShader = static_cast<const MetalShader *>(desc.vertexShader);
+ 
+         MTL::Function *vertexFunction = metalShader->createFunction(desc.specConstants, desc.specConstantsCount);
++        if (vertexFunction == nullptr) {
++            descriptor->release();
++            return;
++        }
+         descriptor->setVertexFunction(vertexFunction);
+ 
+         MTL::VertexDescriptor *vertexDescriptor = MTL::VertexDescriptor::alloc()->init();
+@@ -1571,6 +1692,12 @@ namespace plume {
+         if (desc.pixelShader != nullptr) {
+             const MetalShader *pixelShader = static_cast<const MetalShader *>(desc.pixelShader);
+             MTL::Function *fragmentFunction = pixelShader->createFunction(desc.specConstants, desc.specConstantsCount);
++            if (fragmentFunction == nullptr) {
++                vertexDescriptor->release();
++                vertexFunction->release();
++                descriptor->release();
++                return;
++            }
+             descriptor->setFragmentFunction(fragmentFunction);
+             fragmentFunction->release();
+         }
+@@ -1641,9 +1768,8 @@ namespace plume {
+             state.depthBiasSlopeFactor = desc.slopeScaledDepthBias;
+         }
+ 
+-        if (error != nullptr) {
++        if (state.renderPipelineState == nullptr && error != nullptr) {
+             fprintf(stderr, "MTLDevice newRenderPipelineState: failed with error %s.\n", error->localizedDescription()->utf8String());
+-            return;
+         }
+ 
+         // Release resources
+@@ -1713,7 +1839,11 @@ namespace plume {
+         setLayout = std::make_unique<MetalDescriptorSetLayout>(device, desc);
+ 
+         const uint32_t maxResources = setLayout->descriptorBindingIndices.size();
+-        uint64_t requiredSize = alignUp(setLayout->argumentEncoder->encodedLength(), 256);
++        const uint64_t encodedLength = std::max<uint64_t>(
++            setLayout->argumentEncoder->encodedLength(),
++            static_cast<uint64_t>(maxResources) * sizeof(uint64_t)
++        );
++        uint64_t requiredSize = alignUp(encodedLength, 256);
+ 
+         argumentBuffer = {
+             .mtl = device->mtl->newBuffer(requiredSize, MTL::ResourceStorageModeShared),
+@@ -1834,8 +1964,9 @@ namespace plume {
+ 
+         const uint32_t indexBase = setLayout->descriptorIndexBases[descriptorIndex];
+         const uint32_t bindingIndex = setLayout->descriptorBindingIndices[descriptorIndex];
+-        const auto &setLayoutBinding = setLayout->setBindings[indexBase];
+-        const MTL::DataType dtype = mapDataType(setLayoutBinding.descriptorType);
++        const auto *setLayoutBinding = setLayout->getBinding(bindingIndex);
++        assert(setLayoutBinding != nullptr);
++        const MTL::DataType dtype = mapDataType(setLayoutBinding->descriptorType);
+         MTL::Resource *nativeResource = nullptr;
+         RenderDescriptorRangeType descriptorType = getDescriptorType(bindingIndex);
+ 
+@@ -1988,7 +2119,6 @@ namespace plume {
+         });
+ 
+         presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
+-            currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
+             drawableMtl->release();
+ 
+             {
+@@ -2070,7 +2200,6 @@ namespace plume {
+     bool MetalSwapChain::acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) {
+         assert(signalSemaphore != nullptr);
+         assert(textureIndex != nullptr);
+-        assert(*textureIndex < MAX_DRAWABLES);
+ 
+         // Create a command buffer just to encode the signal
+         MetalAutoreleasePool releasePool;
+@@ -2088,8 +2217,10 @@ namespace plume {
+         }
+ 
+         // Set the texture index and drawable data
+-        *textureIndex = currentAvailableDrawableIndex;
+-        MetalDrawable &drawable = drawables[currentAvailableDrawableIndex];
++        const uint32_t drawableIndex = currentAvailableDrawableIndex;
++        currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
++        *textureIndex = drawableIndex;
++        MetalDrawable &drawable = drawables[drawableIndex];
+         drawable.desc.width = width;
+         drawable.desc.height = height;
+         drawable.desc.flags = RenderTextureFlag::RENDER_TARGET;
+@@ -2145,11 +2276,11 @@ namespace plume {
+         colorAttachments.reserve(desc.colorAttachmentsCount);
+         depthAttachmentReadOnly = desc.depthAttachmentReadOnly;
+ 
+-        const MetalTexture *firstTexture = nullptr;
++        const ExtendedRenderTexture *firstTexture = nullptr;
+ 
+         for (uint32_t i = 0; i < desc.colorAttachmentsCount; i++) {
+             const MetalTextureView *colorAttachmentView = desc.colorAttachmentViews && desc.colorAttachmentViews[i] ? static_cast<const MetalTextureView *>(desc.colorAttachmentViews[i]) : nullptr;
+-            const MetalTexture *colorAttachment = colorAttachmentView ? colorAttachmentView->parentTexture : static_cast<const MetalTexture *>(desc.colorAttachments[i]);
++            const ExtendedRenderTexture *colorAttachment = colorAttachmentView ? static_cast<const ExtendedRenderTexture *>(colorAttachmentView->parentTexture) : static_cast<const ExtendedRenderTexture *>(desc.colorAttachments[i]);
+             assert((colorAttachment->desc.flags & RenderTextureFlag::RENDER_TARGET) && "Color attachment must be a render target.");
+ 
+             MetalAttachment attachment;
+@@ -2236,13 +2367,26 @@ namespace plume {
+ 
+     MetalQueryPool::~MetalQueryPool() {
+         MetalAutoreleasePool releasePool;
+-        sampleBuffer->release();
++        if (sampleBuffer != nullptr) {
++            sampleBuffer->release();
++        }
+     }
+ 
+     void MetalQueryPool::queryResults() {
+         MetalAutoreleasePool releasePool;
++        if (sampleBuffer == nullptr || results.empty()) {
++            return;
++        }
+         const NS::Data* data = sampleBuffer->resolveCounterRange(NS::Range(0, results.size()));
+-        std::memcpy(results.data(), data->mutableBytes(), results.size() * sizeof(uint64_t));
++        if (data == nullptr) {
++            return;
++        }
++        const void *bytes = CFDataGetBytePtr(reinterpret_cast<CFDataRef>(data));
++        const size_t byteLength = static_cast<size_t>(CFDataGetLength(reinterpret_cast<CFDataRef>(data)));
++        const size_t copySize = std::min(byteLength, results.size() * sizeof(uint64_t));
++        if (bytes != nullptr && copySize > 0) {
++            std::memcpy(results.data(), bytes, copySize);
++        }
+     }
+ 
+     const uint64_t *MetalQueryPool::getResults() const {
+@@ -2253,8 +2397,71 @@ namespace plume {
+         return uint32_t(results.size());
+     }
+ 
++    // MetalOcclusionQueryPool
++
++    MetalOcclusionQueryPool::MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount) {
++        assert(device != nullptr);
++        assert(queryCount > 0);
++
++        MetalAutoreleasePool releasePool;
++        this->device = device;
++        this->queryCount = queryCount;
++        this->visibilityBuffer = device->mtl->newBuffer(static_cast<NS::UInteger>(queryCount) * sizeof(uint64_t), MTL::ResourceStorageModeShared);
++        if (this->visibilityBuffer != nullptr) {
++            std::memset(this->visibilityBuffer->contents(), 0, static_cast<size_t>(queryCount) * sizeof(uint64_t));
++            device->addResource(this->visibilityBuffer);
++        }
++        this->results.resize(queryCount, 0);
++    }
++
++    MetalOcclusionQueryPool::~MetalOcclusionQueryPool() {
++        MetalAutoreleasePool releasePool;
++        if (visibilityBuffer != nullptr) {
++            device->removeResource(visibilityBuffer);
++            visibilityBuffer->release();
++        }
++    }
++
++    void MetalOcclusionQueryPool::queryResults() {
++        if (visibilityBuffer != nullptr && queryCount > 0) {
++            std::memcpy(results.data(), visibilityBuffer->contents(), static_cast<size_t>(queryCount) * sizeof(uint64_t));
++        }
++    }
++
++    const uint64_t *MetalOcclusionQueryPool::getResults() const {
++        return results.data();
++    }
++
++    uint32_t MetalOcclusionQueryPool::getCount() const {
++        return queryCount;
++    }
++
++    bool MetalOcclusionQueryPool::getRawResults(uint32_t first, uint32_t count, uint64_t *out) {
++        if (visibilityBuffer == nullptr || out == nullptr) {
++            return false;
++        }
++        if (first > queryCount || count > queryCount - first) {
++            return false;
++        }
++        if (count > 0) {
++            const uint64_t *src = static_cast<const uint64_t *>(visibilityBuffer->contents()) + first;
++            std::memcpy(out, src, static_cast<size_t>(count) * sizeof(uint64_t));
++        }
++        return true;
++    }
++
+     // MetalCommandList
+ 
++    bool MetalCommandList::pendingWholeDepthClear(const RenderTexture *texture, float *depthOut, uint32_t *stencilOut) {
++        (void)texture;
++        (void)depthOut;
++        (void)stencilOut;
++        return false;
++    }
++
++    void MetalCommandList::lazyClearsEndFrame() {
++    }
++
+     MetalCommandList::MetalCommandList(const MetalCommandQueue *queue) {
+         MetalAutoreleasePool releasePool;
+         this->device = queue->device;
+@@ -2285,7 +2492,12 @@ namespace plume {
+ 
+         MetalAutoreleasePool releasePool;
+         startedEncoding = false;
+-        mtl = queue->mtl->commandBufferWithUnretainedReferences();
++        hasTimestamps = false;
++        activeOcclusionPool = nullptr;
++        activeRenderEncoderVisibilityBuffer = nullptr;
++        activeOcclusionQueryActive = false;
++        activeOcclusionQueryOffset = 0;
++        mtl = queue->mtl->commandBuffer();
+         mtl->retain();
+         mtl->setLabel(MTLSTR("RT64 Command List"));
+ 
+@@ -2309,6 +2521,10 @@ namespace plume {
+         endActiveComputeEncoder();
+ 
+         targetFramebuffer = nullptr;
++        activeOcclusionPool = nullptr;
++        activeRenderEncoderVisibilityBuffer = nullptr;
++        activeOcclusionQueryActive = false;
++        activeOcclusionQueryOffset = 0;
+ 
+         for (uint32_t i = 0; i < MAX_VERTEX_BUFFER_BINDINGS; i++) {
+             vertexBuffers[i] = nullptr;
+@@ -2323,7 +2539,8 @@ namespace plume {
+     }
+ 
+     void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
+-        constexpr uint32_t beforeStages = MTL::RenderStageVertex | MTL::RenderStageFragment;
++        // Wait before Fragment only so next pass's Vertex+Tiling stage overlaps previous pass's Fragment stage on Apple TBDR.
++        constexpr uint32_t beforeStages = MTL::RenderStageFragment;
+         for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
+             int &fenceIndex = fenceSlots.wait[stage][i];
+             if (fenceIndex != -1) {
+@@ -2424,6 +2641,38 @@ namespace plume {
+             return;
+         }
+ 
++        if (activeRenderEncoder != nullptr && activeFramebuffer != nullptr && bufferBarriersCount == 0 &&
++            (stages & ~RenderBarrierStage::GRAPHICS) == 0) {
++            bool needsSplit = false;
++            for (uint32_t i = 0; i < textureBarriersCount && !needsSplit; i++) {
++                const ExtendedRenderTexture *t = static_cast<const ExtendedRenderTexture *>(textureBarriers[i].texture);
++                if (activeFramebuffer->depthAttachment.texture == t) {
++                    needsSplit = true;
++                    break;
++                }
++                for (const auto &c : activeFramebuffer->colorAttachments) {
++                    if (c.texture == t) {
++                        needsSplit = true;
++                        break;
++                    }
++                }
++                const uint64_t srcMask = toStageMask(t->barrierStages);
++                for (int s = 0; s < MetalBarrierStage::COUNT; ++s) {
++                    if ((srcMask & (1ull << s)) != 0 && fenceSlots.update[s] > fenceSlots.wait[MetalBarrierStage::GRAPHICS][s]) {
++                        needsSplit = true;
++                        break;
++                    }
++                }
++            }
++            if (!needsSplit) {
++                for (uint32_t i = 0; i < textureBarriersCount; i++) {
++                    ExtendedRenderTexture *interfaceTexture = static_cast<ExtendedRenderTexture *>(textureBarriers[i].texture);
++                    interfaceTexture->barrierStages = stages;
++                }
++                return;
++            }
++        }
++
+         MetalAutoreleasePool releasePool;
+         uint64_t srcStageMask = 0;
+         const uint64_t destStageMask = toStageMask(stages);
+@@ -2529,7 +2778,16 @@ namespace plume {
+         checkActiveRenderEncoder();
+         checkForUpdatesInGraphicsState();
+ 
+-        activeRenderEncoder->drawIndexedPrimitives(currentPrimitiveType, indexCountPerInstance, currentIndexType, indexBuffer, indexBufferOffset + (startIndexLocation * indexTypeSize), instanceCount, baseVertexLocation, startInstanceLocation);
++        activeRenderEncoder->drawIndexedPrimitives(
++            currentPrimitiveType,
++            indexCountPerInstance,
++            currentIndexType,
++            indexBuffer,
++            static_cast<NS::UInteger>(indexBufferOffset) + (static_cast<NS::UInteger>(startIndexLocation) * indexTypeSize),
++            instanceCount,
++            baseVertexLocation,
++            startInstanceLocation
++        );
+     }
+ 
+     void MetalCommandList::setPipeline(const RenderPipeline *pipeline) {
+@@ -2594,6 +2852,25 @@ namespace plume {
+         const RenderPushConstantRange &range = activeComputePipelineLayout->pushConstantRanges[rangeIndex];
+         assert(range.binding < MAX_PUSH_CONSTANT_BINDINGS && "Push constants out of range");
+ 
++#ifdef PLUME_METAL_SPIRV_CROSS_ENABLED
++        const uint32_t copySize = (size == 0) ? range.size : size;
++        const uint32_t writeOffset = range.offset + offset;
++        const size_t requiredSize = alignUp(static_cast<uint64_t>(writeOffset) + copySize);
++        if (pushConstants.empty()) {
++            pushConstants.resize(1);
++            pushConstants[0].binding = 0;
++            pushConstants[0].set = range.set;
++            pushConstants[0].offset = 0;
++            pushConstants[0].size = 0;
++            pushConstants[0].stageFlags = RenderShaderStageFlag::NONE;
++        }
++        if (pushConstants[0].data.size() < requiredSize) {
++            pushConstants[0].data.resize(requiredSize, 0);
++        }
++        memcpy(pushConstants[0].data.data() + writeOffset, data, copySize);
++        pushConstants[0].size = static_cast<uint32_t>(pushConstants[0].data.size());
++        pushConstants[0].stageFlags |= range.stageFlags;
++#else
+         pushConstants.resize(activeComputePipelineLayout->pushConstantRanges.size());
+         pushConstants[rangeIndex].data.resize(alignUp(range.size));
+         memcpy(pushConstants[rangeIndex].data.data() + offset, data, size == 0 ? range.size : size);
+@@ -2602,6 +2879,7 @@ namespace plume {
+         pushConstants[rangeIndex].offset = range.offset;
+         pushConstants[rangeIndex].size = alignUp(range.size);
+         pushConstants[rangeIndex].stageFlags = range.stageFlags;
++#endif
+ 
+         dirtyComputeState.pushConstants = 1;
+     }
+@@ -2648,6 +2926,25 @@ namespace plume {
+         const RenderPushConstantRange &range = activeGraphicsPipelineLayout->pushConstantRanges[rangeIndex];
+         assert(range.binding < MAX_PUSH_CONSTANT_BINDINGS && "Push constants out of range");
+ 
++#ifdef PLUME_METAL_SPIRV_CROSS_ENABLED
++        const uint32_t copySize = (size == 0) ? range.size : size;
++        const uint32_t writeOffset = range.offset + offset;
++        const size_t requiredSize = alignUp(static_cast<uint64_t>(writeOffset) + copySize);
++        if (pushConstants.empty()) {
++            pushConstants.resize(1);
++            pushConstants[0].binding = 0;
++            pushConstants[0].set = range.set;
++            pushConstants[0].offset = 0;
++            pushConstants[0].size = 0;
++            pushConstants[0].stageFlags = RenderShaderStageFlag::NONE;
++        }
++        if (pushConstants[0].data.size() < requiredSize) {
++            pushConstants[0].data.resize(requiredSize, 0);
++        }
++        memcpy(pushConstants[0].data.data() + writeOffset, data, copySize);
++        pushConstants[0].size = static_cast<uint32_t>(pushConstants[0].data.size());
++        pushConstants[0].stageFlags |= range.stageFlags;
++#else
+         pushConstants.resize(activeGraphicsPipelineLayout->pushConstantRanges.size());
+         pushConstants[rangeIndex].data.resize(alignUp(range.size));
+         memcpy(pushConstants[rangeIndex].data.data() + offset, data, size == 0 ? range.size : size);
+@@ -2656,6 +2953,7 @@ namespace plume {
+         pushConstants[rangeIndex].offset = range.offset;
+         pushConstants[rangeIndex].size = alignUp(range.size);
+         pushConstants[rangeIndex].stageFlags = range.stageFlags;
++#endif
+ 
+         dirtyGraphicsState.pushConstants = 1;
+     }
+@@ -2689,7 +2987,7 @@ namespace plume {
+     }
+ 
+     void MetalCommandList::setIndexBuffer(const RenderIndexBufferView *view) {
+-        if (view != nullptr) {
++        if (view != nullptr && view->buffer.ref != nullptr) {
+             const MetalBuffer *interfaceBuffer = static_cast<const MetalBuffer *>(view->buffer.ref);
+             indexBuffer = interfaceBuffer->mtl;
+             indexBufferOffset = view->buffer.offset;
+@@ -2699,8 +2997,8 @@ namespace plume {
+     }
+ 
+     void MetalCommandList::setVertexBuffers(const uint32_t startSlot, const RenderVertexBufferView *views, const uint32_t viewCount, const RenderInputSlot *inputSlots) {
++        (void)inputSlots;
+         if ((views != nullptr) && (viewCount > 0)) {
+-            assert(inputSlots != nullptr);
+             assert(startSlot + viewCount <= MAX_VERTEX_BUFFER_BINDINGS && "Vertex buffer out of range");
+ 
+             // Check for changes in bindings
+@@ -2750,28 +3048,37 @@ namespace plume {
+ 
+     void MetalCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
+         MetalAutoreleasePool releasePool;
+-        endOtherEncoders(EncoderType::Render);
+-        endActiveRenderEncoder();
+-        handlePendingClears();
+-        activeType = EncoderType::Render;
++        const MetalFramebuffer *interfaceFramebuffer = static_cast<const MetalFramebuffer*>(framebuffer);
+ 
+-        if (framebuffer != nullptr) {
+-            const MetalFramebuffer *interfaceFramebuffer = static_cast<const MetalFramebuffer*>(framebuffer);
++        if (interfaceFramebuffer != nullptr && interfaceFramebuffer == activeFramebuffer && activeRenderEncoder != nullptr && !pendingClears.active) {
+             targetFramebuffer = interfaceFramebuffer;
+-            dirtyGraphicsState.setAll();
++            return;
++        }
+ 
+-            // Initialize pending clears
+-            pendingClears.initialAction.clear();
+-            pendingClears.clearValues.clear();
+-            pendingClears.active = false;
++        if (pendingClears.active && targetFramebuffer != nullptr) {
++            handlePendingClears();
++        }
+ 
+-            // Resize for color attachments (1 for depth, 1 for stencil)
+-            const size_t totalAttachments = interfaceFramebuffer->colorAttachments.size() + 2;
+-            pendingClears.initialAction.resize(totalAttachments, MTL::LoadActionLoad);
+-            pendingClears.clearValues.resize(totalAttachments);
+-        } else {
++        if (interfaceFramebuffer == nullptr) {
++            endOtherEncoders(EncoderType::Render);
++            endActiveRenderEncoder();
+             targetFramebuffer = nullptr;
++            return;
+         }
++
++        endOtherEncoders(EncoderType::Render);
++        activeType = EncoderType::Render;
++        targetFramebuffer = interfaceFramebuffer;
++
++        // Initialize pending clears
++        pendingClears.initialAction.clear();
++        pendingClears.clearValues.clear();
++        pendingClears.active = false;
++
++        // Resize for color attachments (1 for depth, 1 for stencil)
++        const size_t totalAttachments = interfaceFramebuffer->colorAttachments.size() + 2;
++        pendingClears.initialAction.resize(totalAttachments, MTL::LoadActionLoad);
++        pendingClears.clearValues.resize(totalAttachments);
+     }
+ 
+     void MetalCommandList::setBlendConstants(const float rgba[4]) {
+@@ -3021,8 +3328,8 @@ namespace plume {
+         checkActiveBlitEncoder();
+         activeType = EncoderType::Blit;
+ 
+-        const MetalTexture *dstTexture = static_cast<const MetalTexture *>(dstLocation.texture);
+-        const MetalTexture *srcTexture = static_cast<const MetalTexture *>(srcLocation.texture);
++        const ExtendedRenderTexture *dstTexture = static_cast<const ExtendedRenderTexture *>(dstLocation.texture);
++        const ExtendedRenderTexture *srcTexture = static_cast<const ExtendedRenderTexture *>(srcLocation.texture);
+         const MetalBuffer *dstBuffer = static_cast<const MetalBuffer *>(dstLocation.buffer);
+         const MetalBuffer *srcBuffer = static_cast<const MetalBuffer *>(srcLocation.buffer);
+ 
+@@ -3050,12 +3357,62 @@ namespace plume {
+                 bytesPerRow,
+                 bytesPerImage,
+                 size,
+-                dstTexture->mtl,
++                dstTexture->getTexture(),
+                 dstLocation.subresource.arrayIndex,
+                 dstLocation.subresource.mipLevel,
+                 dstOrigin
+             );
+             activeBlitEncoder->popDebugGroup();
++        } else if (dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLocation.type == RenderTextureCopyType::SUBRESOURCE) {
++            assert(dstBuffer != nullptr);
++            assert(srcTexture != nullptr);
++
++            const RenderFormat footprintFormat = (dstLocation.placedFootprint.format != RenderFormat::UNKNOWN)
++                ? dstLocation.placedFootprint.format
++                : srcTexture->desc.format;
++            const uint32_t blockWidth = RenderFormatBlockWidth(footprintFormat);
++            const uint32_t rowWidth = dstLocation.placedFootprint.rowWidth > 0
++                ? dstLocation.placedFootprint.rowWidth
++                : dstLocation.placedFootprint.width;
++            const uint32_t horizontalBlocks = (rowWidth + blockWidth - 1) / blockWidth;
++            const uint32_t verticalBlocks = (dstLocation.placedFootprint.height + blockWidth - 1) / blockWidth;
++
++            uint32_t formatSize = RenderFormatSize(footprintFormat);
++            MTL::BlitOption options = MTL::BlitOptionNone;
++            if (RenderFormatIsDepth(srcTexture->desc.format) && RenderFormatIsStencil(srcTexture->desc.format)) {
++                options = MTL::BlitOptionDepthFromDepthStencil;
++                if (footprintFormat == RenderFormat::D32_FLOAT_S8_UINT || footprintFormat == RenderFormat::D24_UNORM_S8_UINT) {
++                    formatSize = 4;
++                }
++            }
++
++            const uint32_t bytesPerRow = horizontalBlocks * formatSize;
++            const uint32_t bytesPerImage = bytesPerRow * verticalBlocks;
++
++            MTL::Origin srcOrigin;
++            MTL::Size size;
++            if (srcBox != nullptr) {
++                srcOrigin = { NS::UInteger(srcBox->left), NS::UInteger(srcBox->top), NS::UInteger(srcBox->front) };
++                size = { NS::UInteger(srcBox->right - srcBox->left), NS::UInteger(srcBox->bottom - srcBox->top), NS::UInteger(srcBox->back - srcBox->front) };
++            } else {
++                srcOrigin = { 0, 0, 0 };
++                size = { dstLocation.placedFootprint.width, dstLocation.placedFootprint.height, dstLocation.placedFootprint.depth };
++            }
++
++            activeBlitEncoder->pushDebugGroup(MTLSTR("CopyTextureToBuffer"));
++            activeBlitEncoder->copyFromTexture(
++                srcTexture->getTexture(),
++                srcLocation.subresource.arrayIndex,
++                srcLocation.subresource.mipLevel,
++                srcOrigin,
++                size,
++                dstBuffer->mtl,
++                dstLocation.placedFootprint.offset,
++                bytesPerRow,
++                bytesPerImage,
++                options
++            );
++            activeBlitEncoder->popDebugGroup();
+         } else {
+             assert(dstTexture != nullptr);
+             assert(srcTexture != nullptr);
+@@ -3074,17 +3431,17 @@ namespace plume {
+             const MTL::Origin dstOrigin = { dstX, dstY, dstZ };
+ 
+             activeBlitEncoder->copyFromTexture(
+-                srcTexture->mtl,                    // source texture
++                srcTexture->getTexture(),           // source texture
+                 srcLocation.subresource.arrayIndex, // source slice (baseArrayLayer)
+                 srcLocation.subresource.mipLevel,   // source mipmap level
+                 srcOrigin,                          // source origin
+                 size,                               // copy size
+-                dstTexture->mtl,                    // destination texture
++                dstTexture->getTexture(),           // destination texture
+                 dstLocation.subresource.arrayIndex, // destination slice (baseArrayLayer)
+                 dstLocation.subresource.mipLevel,   // destination mipmap level
+                 dstOrigin                           // destination origin
+             );
+-          }
++        }
+     }
+ 
+     void MetalCommandList::copyBuffer(const RenderBuffer *dstBuffer, const RenderBuffer *srcBuffer) {
+@@ -3143,6 +3500,10 @@ namespace plume {
+ 
+         MTL::RenderCommandEncoder *encoder = mtl->renderCommandEncoder(renderPassDescriptor);
+         encoder->setLabel(MTLSTR("Resolve Texture Encoder"));
++        barrierUpdate(MetalBarrierStage::GRAPHICS, encoder);
++        if (hasTimestamps) {
++            encoder->updateFence(timestampQueryFence, MTL::RenderStageVertex | MTL::RenderStageFragment);
++        }
+         encoder->endEncoding();
+     }
+ 
+@@ -3155,8 +3516,6 @@ namespace plume {
+         const MetalTexture *dst = static_cast<const MetalTexture *>(dstTexture);
+         const MetalTexture *src = static_cast<const MetalTexture *>(srcTexture);
+ 
+-        assert(dst->mtl->usage() & MTL::TextureUsageShaderWrite);
+-
+         // Check if we can use full texture resolve
+         const bool canUseFullResolve =
+         (dst->desc.width == src->desc.width) &&
+@@ -3173,6 +3532,8 @@ namespace plume {
+             return;
+         }
+ 
++        assert(dst->mtl->usage() & MTL::TextureUsageShaderWrite);
++
+         endOtherEncoders(EncoderType::Resolve);
+         checkActiveResolveTextureComputeEncoder();
+         activeType = EncoderType::Resolve;
+@@ -3229,11 +3590,66 @@ namespace plume {
+ 
+     void MetalCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
+         assert(queryPool != nullptr);
+-        // No-op
++        if (const auto *occlusionPool = dynamic_cast<const MetalOcclusionQueryPool *>(queryPool)) {
++            if (occlusionPool->visibilityBuffer != nullptr && queryFirstIndex < occlusionPool->queryCount) {
++                const uint32_t clampedCount = std::min(queryCount, occlusionPool->queryCount - queryFirstIndex);
++                if (clampedCount > 0) {
++                    std::memset(
++                        static_cast<uint64_t *>(occlusionPool->visibilityBuffer->contents()) + queryFirstIndex,
++                        0,
++                        static_cast<size_t>(clampedCount) * sizeof(uint64_t)
++                    );
++                }
++            }
++            activeOcclusionPool = occlusionPool;
++        } else {
++            hasTimestamps = true;
++        }
++    }
++
++    void MetalCommandList::beginQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) {
++        if (queryPool == nullptr) {
++            return;
++        }
++        const auto *occlusionPool = dynamic_cast<const MetalOcclusionQueryPool *>(queryPool);
++        if (occlusionPool == nullptr || occlusionPool->visibilityBuffer == nullptr || queryIndex >= occlusionPool->queryCount) {
++            return;
++        }
++
++        MetalAutoreleasePool releasePool;
++        activeOcclusionPool = occlusionPool;
++        activeOcclusionQueryActive = true;
++        activeOcclusionQueryOffset = static_cast<uint64_t>(queryIndex) * sizeof(uint64_t);
++
++        if (activeRenderEncoder != nullptr) {
++            if (activeRenderEncoderVisibilityBuffer != occlusionPool->visibilityBuffer) {
++                endActiveRenderEncoder();
++                if (targetFramebuffer != nullptr) {
++                    checkActiveRenderEncoder();
++                }
++            } else {
++                activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeCounting, activeOcclusionQueryOffset);
++            }
++        }
++    }
++
++    void MetalCommandList::endQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) {
++        (void)queryPool;
++        (void)queryIndex;
++        if (!activeOcclusionQueryActive) {
++            return;
++        }
++
++        MetalAutoreleasePool releasePool;
++        activeOcclusionQueryActive = false;
++        if (activeRenderEncoder != nullptr && activeRenderEncoderVisibilityBuffer != nullptr) {
++            activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, 0);
++        }
+     }
+ 
+     void MetalCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
+         assert(queryPool != nullptr);
++        hasTimestamps = true;
+ 
+         MetalAutoreleasePool releasePool;
+         const MetalQueryPool *interfaceQueryPool = static_cast<const MetalQueryPool *>(queryPool);
+@@ -3353,7 +3769,9 @@ namespace plume {
+         if (activeComputeEncoder != nullptr) {
+             bindEncoderResources(activeComputeEncoder, true);
+             barrierUpdate(MetalBarrierStage::COMPUTE, activeComputeEncoder);
+-            activeComputeEncoder->updateFence(timestampQueryFence);
++            if (hasTimestamps) {
++                activeComputeEncoder->updateFence(timestampQueryFence);
++            }
+             activeComputeEncoder->endEncoding();
+             activeComputeEncoder->release();
+             activeComputeEncoder = nullptr;
+@@ -3368,13 +3786,14 @@ namespace plume {
+         assert(targetFramebuffer != nullptr);
+         endOtherEncoders(EncoderType::Render);
+ 
+-        if (pendingClears.active) {
++        if (pendingClears.active || (activeRenderEncoder != nullptr && activeFramebuffer != targetFramebuffer)) {
+             endActiveRenderEncoder();
+         }
+ 
+         activeType = EncoderType::Render;
+ 
+         if (activeRenderEncoder == nullptr) {
++            activeFramebuffer = targetFramebuffer;
+             // target frame buffer & sample positions affect the descriptor
+             MTL::RenderPassDescriptor *renderDescriptor = MTL::RenderPassDescriptor::renderPassDescriptor();
+ 
+@@ -3407,6 +3826,13 @@ namespace plume {
+                 renderDescriptor->setSamplePositions(targetFramebuffer->samplePositions, targetFramebuffer->sampleCount);
+             }
+ 
++            if (activeOcclusionPool != nullptr && activeOcclusionPool->visibilityBuffer != nullptr) {
++                renderDescriptor->setVisibilityResultBuffer(activeOcclusionPool->visibilityBuffer);
++                activeRenderEncoderVisibilityBuffer = activeOcclusionPool->visibilityBuffer;
++            } else {
++                activeRenderEncoderVisibilityBuffer = nullptr;
++            }
++
+             activeRenderEncoder = mtl->renderCommandEncoder(renderDescriptor);
+             activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
+ 
+@@ -3414,6 +3840,10 @@ namespace plume {
+ 
+             activeRenderEncoder->retain();
+ 
++            if (activeOcclusionQueryActive && activeRenderEncoderVisibilityBuffer != nullptr) {
++                activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeCounting, activeOcclusionQueryOffset);
++            }
++
+             startedEncoding = true;
+ 
+             // Reset pending clears since we've now handled them
+@@ -3483,24 +3913,26 @@ namespace plume {
+ 
+         // Depth bias
+         if (dirtyGraphicsState.depthBias) {
+-            float newDepthBias, newSlopeScale, newClamp;
+-            if (activeRenderState->dynamicDepthBiasEnabled) {
+-                newDepthBias = dynamicDepthBias.depthBias;
+-                newSlopeScale = dynamicDepthBias.slopeScaledDepthBias;
+-                newClamp = dynamicDepthBias.depthBiasClamp;
+-            } else {
+-                newDepthBias = activeRenderState->depthBiasConstantFactor;
+-                newSlopeScale = activeRenderState->depthBiasSlopeFactor;
+-                newClamp = activeRenderState->depthBiasClamp;
+-            }
++            if (activeRenderState) {
++                float newDepthBias, newSlopeScale, newClamp;
++                if (activeRenderState->dynamicDepthBiasEnabled) {
++                    newDepthBias = dynamicDepthBias.depthBias;
++                    newSlopeScale = dynamicDepthBias.slopeScaledDepthBias;
++                    newClamp = dynamicDepthBias.depthBiasClamp;
++                } else {
++                    newDepthBias = activeRenderState->depthBiasConstantFactor;
++                    newSlopeScale = activeRenderState->depthBiasSlopeFactor;
++                    newClamp = activeRenderState->depthBiasClamp;
++                }
+ 
+-            if (newDepthBias != stateCache.lastDepthBias ||
+-                newSlopeScale != stateCache.lastSlopeScaledDepthBias ||
+-                newClamp != stateCache.lastDepthBiasClamp) {
+-                activeRenderEncoder->setDepthBias(newDepthBias, newSlopeScale, newClamp);
+-                stateCache.lastDepthBias = newDepthBias;
+-                stateCache.lastSlopeScaledDepthBias = newSlopeScale;
+-                stateCache.lastDepthBiasClamp = newClamp;
++                if (newDepthBias != stateCache.lastDepthBias ||
++                    newSlopeScale != stateCache.lastSlopeScaledDepthBias ||
++                    newClamp != stateCache.lastDepthBiasClamp) {
++                    activeRenderEncoder->setDepthBias(newDepthBias, newSlopeScale, newClamp);
++                    stateCache.lastDepthBias = newDepthBias;
++                    stateCache.lastSlopeScaledDepthBias = newSlopeScale;
++                    stateCache.lastDepthBiasClamp = newClamp;
++                }
+             }
+             dirtyGraphicsState.depthBias = 0;
+         }
+@@ -3565,10 +3997,14 @@ namespace plume {
+         if (activeRenderEncoder != nullptr) {
+             bindEncoderResources(activeRenderEncoder, false);
+             barrierUpdate(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+-            activeRenderEncoder->updateFence(timestampQueryFence, MTL::RenderStageVertex | MTL::RenderStageFragment);
++            if (hasTimestamps) {
++                activeRenderEncoder->updateFence(timestampQueryFence, MTL::RenderStageVertex | MTL::RenderStageFragment);
++            }
+             activeRenderEncoder->endEncoding();
+             activeRenderEncoder->release();
+             activeRenderEncoder = nullptr;
++            activeFramebuffer = nullptr;
++            activeRenderEncoderVisibilityBuffer = nullptr;
+             currentEncoderDescriptorSets.clear();
+ 
+             // Mark all state as needing rebind for next encoder
+@@ -3597,7 +4033,9 @@ namespace plume {
+     void MetalCommandList::endActiveBlitEncoder() {
+         if (activeBlitEncoder != nullptr) {
+             barrierUpdate(MetalBarrierStage::COPY, activeBlitEncoder);
+-            activeBlitEncoder->updateFence(timestampQueryFence);
++            if (hasTimestamps) {
++                activeBlitEncoder->updateFence(timestampQueryFence);
++            }
+             activeBlitEncoder->endEncoding();
+             activeBlitEncoder->release();
+             activeBlitEncoder = nullptr;
+@@ -3625,7 +4063,9 @@ namespace plume {
+     void MetalCommandList::endActiveResolveTextureComputeEncoder() {
+         if (activeResolveComputeEncoder != nullptr) {
+             barrierUpdate(MetalBarrierStage::COPY, activeResolveComputeEncoder);
+-            activeResolveComputeEncoder->updateFence(timestampQueryFence);
++            if (hasTimestamps) {
++                activeResolveComputeEncoder->updateFence(timestampQueryFence);
++            }
+             activeResolveComputeEncoder->endEncoding();
+             activeResolveComputeEncoder->release();
+             activeResolveComputeEncoder = nullptr;
+@@ -3674,6 +4114,7 @@ namespace plume {
+     // MetalCommandFence
+ 
+     MetalCommandFence::MetalCommandFence(MetalDevice *device) {
++        (void)device;
+         MetalAutoreleasePool releasePool;
+         semaphore = dispatch_semaphore_create(0);
+     }
+@@ -3683,6 +4124,16 @@ namespace plume {
+         dispatch_release(semaphore);
+     }
+ 
++    bool MetalCommandFence::isSignaled() const {
++        return signaled.load(std::memory_order_acquire);
++    }
++
++    void MetalCommandFence::reset() {
++        signaled.store(false, std::memory_order_release);
++        while (dispatch_semaphore_wait(semaphore, DISPATCH_TIME_NOW) == 0) {
++        }
++    }
++
+     // MetalCommandSemaphore
+ 
+     MetalCommandSemaphore::MetalCommandSemaphore(const MetalDevice *device) {
+@@ -3731,17 +4182,19 @@ namespace plume {
+ 
+         // Create a new command buffer to encode the wait semaphores into
+         MetalAutoreleasePool releasePool;
+-        MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
+-        cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
+-        cmdBuffer->enqueue();
++        if (waitSemaphoreCount > 0) {
++            MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
++            cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
++            cmdBuffer->enqueue();
++
++            for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
++                MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
++                cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
++            }
+ 
+-        for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+-            MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
+-            cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
++            cmdBuffer->commit();
+         }
+ 
+-        cmdBuffer->commit();
+-
+         // Commit all command lists except the last one
+ 
+         for (uint32_t i = 0; i < commandListCount - 1; i++) {
+@@ -3758,8 +4211,23 @@ namespace plume {
+         interfaceCommandList->mtl->enqueue();
+ 
+         if (signalFence != nullptr) {
+-            interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
+-                dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
++            MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(signalFence);
++            metalFence->reset();
++            interfaceCommandList->mtl->addCompletedHandler([metalFence](MTL::CommandBuffer* cmdBuffer) {
++                if (cmdBuffer != nullptr && cmdBuffer->status() == MTL::CommandBufferStatusError) {
++                    static uint32_t errCount = 0;
++                    if (++errCount <= 16) {
++                        NS::Error *err = cmdBuffer->error();
++                        fprintf(stderr, "[metal-cb-error #%u] status=%lu code=%ld desc=%s\n",
++                                errCount,
++                                static_cast<unsigned long>(cmdBuffer->status()),
++                                err ? static_cast<long>(err->code()) : -1L,
++                                (err && err->localizedDescription()) ? err->localizedDescription()->utf8String() : "none");
++                        fflush(stderr);
++                    }
++                }
++                metalFence->signaled.store(true, std::memory_order_release);
++                dispatch_semaphore_signal(metalFence->semaphore);
+             });
+         }
+ 
+@@ -3774,8 +4242,35 @@ namespace plume {
+ 
+     void MetalCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
+         MetalAutoreleasePool releasePool;
+-        const MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
++        MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
+         dispatch_semaphore_wait(metalFence->semaphore, DISPATCH_TIME_FOREVER);
++        metalFence->signaled.store(false, std::memory_order_release);
++    }
++
++    void MetalCommandQueue::signalFence(RenderCommandFence *fence) {
++        assert(fence != nullptr);
++        MetalAutoreleasePool releasePool;
++        MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
++        metalFence->reset();
++
++        MTL::CommandBuffer *cmdBuffer = mtl->commandBufferWithUnretainedReferences();
++        cmdBuffer->setLabel(MTLSTR("Signal Fence Command Buffer"));
++        cmdBuffer->enqueue();
++        cmdBuffer->addCompletedHandler([metalFence](MTL::CommandBuffer *cb) {
++            (void)cb;
++            metalFence->signaled.store(true, std::memory_order_release);
++            dispatch_semaphore_signal(metalFence->semaphore);
++        });
++        cmdBuffer->commit();
++    }
++
++    void MetalCommandQueue::waitIdle() {
++        MetalAutoreleasePool releasePool;
++        MTL::CommandBuffer *cmdBuffer = mtl->commandBufferWithUnretainedReferences();
++        cmdBuffer->setLabel(MTLSTR("Wait Idle Command Buffer"));
++        cmdBuffer->enqueue();
++        cmdBuffer->commit();
++        cmdBuffer->waitUntilCompleted();
+     }
+ 
+     // MetalPipelineLayout
+@@ -3867,7 +4362,7 @@ namespace plume {
+         capabilities.resolveRegion = true;
+         capabilities.resolveModes = false;
+         capabilities.scalarBlockLayout = true;
+-        capabilities.presentWait = true;
++        capabilities.presentWait = false;
+         capabilities.preferHDR = mtl->recommendedMaxWorkingSetSize() > (512 * 1024 * 1024);
+         capabilities.dynamicDepthBias = true;
+         capabilities.uma = mtl->hasUnifiedMemory();
+@@ -3896,6 +4391,9 @@ namespace plume {
+             MTL::ResidencySetDescriptor* residencySetDescriptor = MTL::ResidencySetDescriptor::alloc()->init();
+             residencySet = mtl->newResidencySet(residencySetDescriptor, nullptr);
+             residencySetDescriptor->release();
++            if (residencySet != nullptr) {
++                residencySet->requestResidency();
++            }
+         }
+     }
+ 
+@@ -3930,7 +4428,11 @@ namespace plume {
+     }
+ 
+     std::unique_ptr<RenderShader> MetalDevice::createShader(const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format) {
+-        return std::make_unique<MetalShader>(this, data, size, entryPointName, format);
++        auto shader = std::make_unique<MetalShader>(this, data, size, entryPointName, format);
++        if (shader->library == nullptr) {
++            return nullptr;
++        }
++        return shader;
+     }
+ 
+     std::unique_ptr<RenderSampler> MetalDevice::createSampler(const RenderSamplerDesc &desc) {
+@@ -3938,11 +4440,19 @@ namespace plume {
+     }
+ 
+     std::unique_ptr<RenderPipeline> MetalDevice::createComputePipeline(const RenderComputePipelineDesc &desc) {
+-        return std::make_unique<MetalComputePipeline>(this, desc);
++        auto pipeline = std::make_unique<MetalComputePipeline>(this, desc);
++        if (pipeline->state.pipelineState == nullptr) {
++            return nullptr;
++        }
++        return pipeline;
+     }
+ 
+     std::unique_ptr<RenderPipeline> MetalDevice::createGraphicsPipeline(const RenderGraphicsPipelineDesc &desc) {
+-        return std::make_unique<MetalGraphicsPipeline>(this, desc);
++        auto pipeline = std::make_unique<MetalGraphicsPipeline>(this, desc);
++        if (pipeline->state.renderPipelineState == nullptr) {
++            return nullptr;
++        }
++        return pipeline;
+     }
+ 
+     std::unique_ptr<RenderPipeline> MetalDevice::createRaytracingPipeline(const RenderRaytracingPipelineDesc &desc, const RenderPipeline *previousPipeline) {
+@@ -3990,6 +4500,10 @@ namespace plume {
+         return std::make_unique<MetalQueryPool>(this, queryCount);
+     }
+ 
++    std::unique_ptr<RenderQueryPool> MetalDevice::createOcclusionQueryPool(uint32_t queryCount) {
++        return std::make_unique<MetalOcclusionQueryPool>(this, queryCount);
++    }
++
+     void MetalDevice::setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) {
+         // TODO: Unimplemented (Raytracing).
+     }
+diff --git a/plume_metal.h b/plume_metal.h
+index 4e8dca2..1f21000 100644
+--- a/plume_metal.h
++++ b/plume_metal.h
+@@ -269,7 +269,7 @@ namespace plume {
+     };
+ 
+     struct MetalAttachment {
+-        const MetalTexture *texture = nullptr;
++        const ExtendedRenderTexture *texture = nullptr;
+         const MetalTextureView *textureView = nullptr;
+         RenderFormat format = RenderFormat::UNKNOWN;
+         uint32_t width = 0;
+@@ -309,6 +309,20 @@ namespace plume {
+         virtual uint32_t getCount() const override;
+     };
+ 
++    struct MetalOcclusionQueryPool : RenderQueryPool {
++        MetalDevice *device = nullptr;
++        MTL::Buffer *visibilityBuffer = nullptr;
++        uint32_t queryCount = 0;
++        std::vector<uint64_t> results;
++
++        MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount);
++        ~MetalOcclusionQueryPool() override;
++        void queryResults() override;
++        const uint64_t *getResults() const override;
++        uint32_t getCount() const override;
++        bool getRawResults(uint32_t first, uint32_t count, uint64_t *out) override;
++    };
++
+     enum MetalBarrierStage {
+         GRAPHICS = 0,
+         COMPUTE,
+@@ -334,7 +348,7 @@ namespace plume {
+         union ClearValue {
+             RenderColor color;
+             float depth;
+-            float stencil;
++            uint32_t stencil;
+ 
+             ClearValue() : depth(0.0f) {}
+             ~ClearValue() {}
+@@ -418,11 +432,11 @@ namespace plume {
+         MTL::PrimitiveType currentPrimitiveType = MTL::PrimitiveTypeTriangle;
+         MTL::IndexType currentIndexType = MTL::IndexTypeUInt32;
+         MTL::Buffer *indexBuffer = nullptr;
+-        uint32_t indexBufferOffset = 0;
++        uint64_t indexBufferOffset = 0;
+         uint32_t indexTypeSize = 0;
+ 
+         MTL::Buffer* vertexBuffers[MAX_VERTEX_BUFFER_BINDINGS] = {};
+-        uint32_t vertexBufferOffsets[MAX_VERTEX_BUFFER_BINDINGS] = {};
++        uint64_t vertexBufferOffsets[MAX_VERTEX_BUFFER_BINDINGS] = {};
+         std::vector<MTL::Viewport> viewportVector;
+         std::vector<MTL::ScissorRect> scissorVector;
+         std::vector<PushConstantData> pushConstants;
+@@ -446,6 +460,7 @@ namespace plume {
+         MetalDevice *device = nullptr;
+         const MetalCommandQueue *queue = nullptr;
+         const MetalFramebuffer *targetFramebuffer = nullptr;
++        const MetalFramebuffer *activeFramebuffer = nullptr;
+         const MetalPipelineLayout *activeComputePipelineLayout = nullptr;
+         const MetalPipelineLayout *activeGraphicsPipelineLayout = nullptr;
+         const MetalRenderState *activeRenderState = nullptr;
+@@ -454,6 +469,15 @@ namespace plume {
+         MetalDescriptorSet* computeDescriptorSets[MAX_DESCRIPTOR_SET_BINDINGS] = {};
+ 
+         MTL::Fence *timestampQueryFence = nullptr;
++        bool hasTimestamps = false;
++
++        const MetalOcclusionQueryPool *activeOcclusionPool = nullptr;
++        const MTL::Buffer *activeRenderEncoderVisibilityBuffer = nullptr;
++        bool activeOcclusionQueryActive = false;
++        uint64_t activeOcclusionQueryOffset = 0;
++
++        static bool pendingWholeDepthClear(const RenderTexture *texture, float *depthOut, uint32_t *stencilOut);
++        static void lazyClearsEndFrame();
+ 
+         std::unordered_set<MetalDescriptorSet*> currentEncoderDescriptorSets;
+         void bindEncoderResources(MTL::CommandEncoder* encoder, bool isCompute);
+@@ -504,6 +528,8 @@ namespace plume {
+         void discardTexture(const RenderTexture* texture) override;
+         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
+         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
++        void beginQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
++        void endQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
+         void endOtherEncoders(EncoderType type);
+         void checkActiveComputeEncoder();
+         void endActiveComputeEncoder();
+@@ -534,9 +560,12 @@ namespace plume {
+ 
+     struct MetalCommandFence : RenderCommandFence {
+         dispatch_semaphore_t semaphore;
++        std::atomic<bool> signaled{false};
+ 
+         MetalCommandFence(MetalDevice *device);
+         ~MetalCommandFence() override;
++        bool isSignaled() const;
++        void reset();
+     };
+ 
+     struct MetalCommandSemaphore : RenderCommandSemaphore {
+@@ -557,6 +586,8 @@ namespace plume {
+         std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) override;
+         void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
+         void waitForCommandFence(RenderCommandFence *fence) override;
++        void signalFence(RenderCommandFence *fence);
++        void waitIdle();
+     };
+ 
+     struct MetalBuffer : RenderBuffer {
+@@ -757,6 +788,7 @@ namespace plume {
+         std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
+         std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
+         std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;
++        std::unique_ptr<RenderQueryPool> createOcclusionQueryPool(uint32_t queryCount) override;
+         void setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) override;
+         void setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) override;
+         void setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) override;
+@@ -791,4 +823,6 @@ namespace plume {
+         const std::vector<std::string> &getDeviceNames() const override;
+         bool isValid() const;
+     };
++
++    extern std::unique_ptr<RenderInterface> CreateMetalInterface();
+ }
+diff --git a/plume_metal_spirv.cpp b/plume_metal_spirv.cpp
+new file mode 100644
+index 0000000..c7c506d
+--- /dev/null
++++ b/plume_metal_spirv.cpp
+@@ -0,0 +1,130 @@
++//
++// plume
++//
++// Copyright (c) 2024 renderbag and contributors. All rights reserved.
++// Licensed under the MIT license. See LICENSE file for details.
++//
++
++#include "plume_metal_spirv.h"
++
++#include <exception>
++#include <spirv_msl.hpp>
++#include <spirv_parser.hpp>
++
++namespace plume {
++    namespace {
++        constexpr uint32_t kMaxDescriptorSetBindings = 8;
++        constexpr uint32_t kPushConstantsBindingIndex = 8;
++    }
++
++    bool CompileSpirvToMsl(const void *data, uint64_t size, const char *entryPointName,
++                           std::string &outMsl, std::string &outEntryPoint, std::string &outError) {
++        if (data == nullptr || size < sizeof(uint32_t) || (size % sizeof(uint32_t)) != 0) {
++            outError = "Invalid SPIR-V bytecode buffer";
++            return false;
++        }
++
++        try {
++            const uint32_t *words = reinterpret_cast<const uint32_t *>(data);
++            const size_t wordCount = static_cast<size_t>(size / sizeof(uint32_t));
++
++            spirv_cross::Parser parser(words, wordCount);
++            parser.parse();
++
++            spirv_cross::CompilerMSL msl(parser.get_parsed_ir());
++
++            const auto entryPoints = msl.get_entry_points_and_stages();
++            if (entryPoints.empty()) {
++                outError = "SPIR-V module has no entry points";
++                return false;
++            }
++
++            std::string selectedName = entryPoints[0].name;
++            spv::ExecutionModel selectedStage = entryPoints[0].execution_model;
++            if (entryPointName != nullptr && entryPointName[0] != '\0') {
++                for (const auto &ep : entryPoints) {
++                    if (ep.name == entryPointName) {
++                        selectedName = ep.name;
++                        selectedStage = ep.execution_model;
++                        break;
++                    }
++                }
++            }
++            msl.set_entry_point(selectedName, selectedStage);
++
++            // Mark BuiltInPosition as [[invariant]] on vertex shaders so Metal's
++            // preserveInvariance compile option produces bit-identical clip positions
++            // across Z-prepass and color passes (fixes depth-EQUAL terrain holes).
++            if (selectedStage == spv::ExecutionModelVertex) {
++                const auto resources = msl.get_shader_resources();
++                for (const auto &outVar : resources.stage_outputs) {
++                    if (msl.has_decoration(outVar.id, spv::DecorationBuiltIn) &&
++                        msl.get_decoration(outVar.id, spv::DecorationBuiltIn) == spv::BuiltInPosition) {
++                        msl.set_decoration(outVar.id, spv::DecorationInvariant);
++                    }
++                    const auto &type = msl.get_type(outVar.base_type_id);
++                    if (type.basetype == spirv_cross::SPIRType::Struct) {
++                        for (uint32_t m = 0; m < type.member_types.size(); ++m) {
++                            if (msl.has_member_decoration(type.self, m, spv::DecorationBuiltIn) &&
++                                msl.get_member_decoration(type.self, m, spv::DecorationBuiltIn) == spv::BuiltInPosition) {
++                                msl.set_member_decoration(type.self, m, spv::DecorationInvariant);
++                            }
++                        }
++                    }
++                }
++            }
++
++            spirv_cross::CompilerMSL::Options mslOptions;
++            mslOptions.platform = spirv_cross::CompilerMSL::Options::macOS;
++            mslOptions.msl_version = spirv_cross::CompilerMSL::Options::make_msl_version(3, 0);
++            mslOptions.set_msl_version(3, 0);
++            mslOptions.argument_buffers = true;
++            mslOptions.argument_buffers_tier = spirv_cross::CompilerMSL::Options::ArgumentBuffersTier::Tier2;
++            mslOptions.texture_buffer_native = true;
++            mslOptions.enable_decoration_binding = true;
++            mslOptions.force_active_argument_buffer_resources = true;
++            mslOptions.pad_fragment_output_components = true;
++            mslOptions.agx_manual_cube_grad_fixup = true;
++            msl.set_msl_options(mslOptions);
++
++            auto commonOptions = msl.get_common_options();
++            commonOptions.vertex.flip_vert_y = true;
++            msl.set_common_options(commonOptions);
++
++            constexpr spv::ExecutionModel kStages[] = {
++                spv::ExecutionModelVertex,
++                spv::ExecutionModelFragment,
++                spv::ExecutionModelGLCompute,
++            };
++
++            for (uint32_t set = 0; set < kMaxDescriptorSetBindings; ++set) {
++                msl.set_argument_buffer_device_address_space(set, true);
++                for (spv::ExecutionModel stage : kStages) {
++                    spirv_cross::MSLResourceBinding argBufBinding{};
++                    argBufBinding.stage = stage;
++                    argBufBinding.desc_set = set;
++                    argBufBinding.binding = spirv_cross::kArgumentBufferBinding;
++                    argBufBinding.msl_buffer = set;
++                    msl.add_msl_resource_binding(argBufBinding);
++                }
++            }
++
++            for (spv::ExecutionModel stage : kStages) {
++                spirv_cross::MSLResourceBinding pushBinding{};
++                pushBinding.stage = stage;
++                pushBinding.desc_set = spirv_cross::kPushConstDescSet;
++                pushBinding.binding = spirv_cross::kPushConstBinding;
++                pushBinding.msl_buffer = kPushConstantsBindingIndex;
++                msl.add_msl_resource_binding(pushBinding);
++            }
++
++            outMsl = msl.compile();
++            const std::string &cleansed = msl.get_cleansed_entry_point_name(selectedName, selectedStage);
++            outEntryPoint = cleansed.empty() ? selectedName : cleansed;
++            return true;
++        } catch (const std::exception &e) {
++            outError = e.what();
++            return false;
++        }
++    }
++}
+diff --git a/plume_metal_spirv.h b/plume_metal_spirv.h
+new file mode 100644
+index 0000000..21add00
+--- /dev/null
++++ b/plume_metal_spirv.h
+@@ -0,0 +1,16 @@
++//
++// plume
++//
++// Copyright (c) 2024 renderbag and contributors. All rights reserved.
++// Licensed under the MIT license. See LICENSE file for details.
++//
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace plume {
++    bool CompileSpirvToMsl(const void *data, uint64_t size, const char *entryPointName,
++                           std::string &outMsl, std::string &outEntryPoint, std::string &outError);
++}

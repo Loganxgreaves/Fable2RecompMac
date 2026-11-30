@@ -12,11 +12,19 @@ namespace eot::gpu {
 
 #if defined(EOT_D3D12)
 inline constexpr bool g_vulkan = false;
+inline constexpr bool g_metal = false;
 inline constexpr plume::RenderShaderFormat kHostShaderFormat =
     plume::RenderShaderFormat::DXIL;
 #define EOT_BLOB_SYMBOL(name) g_##name##_dxil
+#elif defined(EOT_METAL)
+inline constexpr bool g_vulkan = false;
+inline constexpr bool g_metal = true;
+inline constexpr plume::RenderShaderFormat kHostShaderFormat =
+    plume::RenderShaderFormat::SPIRV;
+#define EOT_BLOB_SYMBOL(name) g_##name##_spirv
 #else
 inline constexpr bool g_vulkan = true;
+inline constexpr bool g_metal = false;
 inline constexpr plume::RenderShaderFormat kHostShaderFormat =
     plume::RenderShaderFormat::SPIRV;
 #define EOT_BLOB_SYMBOL(name) g_##name##_spirv

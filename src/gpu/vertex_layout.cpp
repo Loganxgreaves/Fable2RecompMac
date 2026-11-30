@@ -530,7 +530,7 @@ const InputLayout *BuildInputLayout(u64 vs_hash, const std::vector<VertexInput> 
     const u32 vformat = match->type & 0x3F;
     if (in.usage == static_cast<u32>(DeclUsage::TexCoord) && t.integer && t.sixteenBit &&
         vformat != 31 && vformat != 32) {
-      if (g_mvk) {
+      if (g_mvk || g_metal) {
         t.format = t.byteSize == 4 ? plume::RenderFormat::R16G16_SINT
                                    : plume::RenderFormat::R16G16B16A16_SINT;
       } else {
@@ -552,7 +552,7 @@ const InputLayout *BuildInputLayout(u64 vs_hash, const std::vector<VertexInput> 
                               : plume::RenderFormat::A2B10G10R10_UNORM_PACK32;
       t.packedDec3 = false;
     }
-    if (g_mvk && (t.packedDec3 || t.packed111110))
+    if ((g_mvk || g_metal) && (t.packedDec3 || t.packed111110))
       t.format = plume::RenderFormat::R32_FLOAT;
     if (t.sixteenBit) {
       SetSwapBit(*layout, in.usage, in.usageIndex);

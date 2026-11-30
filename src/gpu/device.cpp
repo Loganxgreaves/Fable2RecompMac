@@ -25,6 +25,8 @@
 #include <plume_render_interface_builders.h>
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
+#elif defined(EOT_METAL)
+#include <plume_metal.h>
 #else
 #include <plume_vulkan.h>
 #endif
@@ -87,6 +89,8 @@
 namespace plume {
 #if defined(EOT_D3D12)
 extern std::unique_ptr<RenderInterface> CreateD3D12Interface();
+#elif defined(EOT_METAL)
+extern std::unique_ptr<RenderInterface> CreateMetalInterface();
 #else
 extern std::unique_ptr<RenderInterface> CreateVulkanInterface();
 #endif
@@ -178,6 +182,9 @@ std::string DescribeBackend(plume::RenderDevice *device) {
     return std::format("D3D12 {}_{}", (fl >> 12) & 0xF, (fl >> 8) & 0xF);
   }
   return "D3D12";
+#elif defined(EOT_METAL)
+  (void)device;
+  return "Metal";
 #else
   (void)device;
   return "Vulkan";
@@ -262,6 +269,14 @@ bool DumpHostRawLocked(VideoState &s, HostTexture &host, const char *path) {
   if (!readback)
     return false;
   TransitionLocked(s, host, plume::RenderTextureLayout::COPY_SOURCE);
+#if defined(EOT_METAL)
+  {
+    const plume::RenderBox box(0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h), 0, 1);
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::PlacedFootprint(readback.get(), host.format, w, h, 1, w, 0),
+        plume::RenderTextureCopyLocation::Subresource(host.texture.get(), 0, 0), 0, 0, 0, &box);
+  }
+#else
   VkBufferImageCopy region{};
   region.imageSubresource = {
       static_cast<VkImageAspectFlags>(host.isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0,
@@ -271,6 +286,7 @@ bool DumpHostRawLocked(VideoState &s, HostTexture &host, const char *path) {
                          static_cast<plume::VulkanTexture *>(host.texture.get())->vk,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                          static_cast<plume::VulkanBuffer *>(readback.get())->vk, 1, &region);
+#endif
   s.bound_pipeline = nullptr;
   s.bound_framebuffer = nullptr;
   const u32 cur = s.recording_slot();
@@ -309,6 +325,14 @@ bool DumpHostMipBc1Locked(VideoState &s, HostTexture &host, u32 level, const cha
     return false;
   auto *cmd = s.command_list;
   TransitionLocked(s, host, plume::RenderTextureLayout::COPY_SOURCE);
+#if defined(EOT_METAL)
+  {
+    const plume::RenderBox box(0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h), 0, 1);
+    cmd->copyTextureRegion(
+        plume::RenderTextureCopyLocation::PlacedFootprint(readback.get(), host.format, w, h, 1, bw * 4, 0),
+        plume::RenderTextureCopyLocation::Subresource(host.texture.get(), level, 0), 0, 0, 0, &box);
+  }
+#else
   VkBufferImageCopy region{};
   region.bufferRowLength = bw * 4;
   region.bufferImageHeight = bh * 4;
@@ -320,6 +344,7 @@ bool DumpHostMipBc1Locked(VideoState &s, HostTexture &host, u32 level, const cha
                          static_cast<plume::VulkanTexture *>(host.texture.get())->vk,
                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                          static_cast<plume::VulkanBuffer *>(readback.get())->vk, 1, &region);
+#endif
   s.bound_pipeline = nullptr;
   s.bound_framebuffer = nullptr;
   const u32 cur = s.recording_slot();
@@ -451,6 +476,13 @@ bool DumpHostTextureLocked(VideoState &s, HostTexture &host, const char *path, f
     src.SubresourceIndex = 0;
     static_cast<plume::D3D12CommandList *>(cmd)->d3d->CopyTextureRegion(&dst, 0, 0, 0, &src,
                                                                         nullptr);
+  }
+#elif defined(EOT_METAL)
+  {
+    const plume::RenderBox box(0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h), 0, 1);
+    cmd->copyTextureRegion(
+        plume::RenderTextureCopyLocation::PlacedFootprint(readback.get(), target.format, w, h, 1, row / 4, 0),
+        plume::RenderTextureCopyLocation::Subresource(target.texture.get(), 0, 0), 0, 0, 0, &box);
   }
 #else
   {
@@ -799,6 +831,8 @@ CreateHostBuffer(plume::RenderDevice *device, const plume::RenderBufferDesc &des
   if (!buffer
 #if defined(EOT_D3D12)
       || static_cast<plume::D3D12Buffer *>(buffer.get())->d3d == nullptr
+#elif defined(EOT_METAL)
+      || static_cast<plume::MetalBuffer *>(buffer.get())->mtl == nullptr
 #else
       || static_cast<plume::VulkanBuffer *>(buffer.get())->vk == VK_NULL_HANDLE
 #endif
@@ -833,6 +867,8 @@ CreateHostTexture(plume::RenderDevice *device, const plume::RenderTextureDesc &d
   if (!texture
 #if defined(EOT_D3D12)
       || static_cast<plume::D3D12Texture *>(texture.get())->d3d == nullptr
+#elif defined(EOT_METAL)
+      || static_cast<plume::MetalTexture *>(texture.get())->mtl == nullptr
 #else
       || static_cast<plume::VulkanTexture *>(texture.get())->vk == VK_NULL_HANDLE
 #endif
@@ -863,6 +899,8 @@ CreateHostGraphicsPipeline(plume::RenderDevice *device,
   if (!pipeline
 #if defined(EOT_D3D12)
       || static_cast<plume::D3D12GraphicsPipeline *>(pipeline.get())->d3d == nullptr
+#elif defined(EOT_METAL)
+      || static_cast<plume::MetalGraphicsPipeline *>(pipeline.get())->state.renderPipelineState == nullptr
 #else
       || static_cast<plume::VulkanGraphicsPipeline *>(pipeline.get())->vk == VK_NULL_HANDLE
 #endif
@@ -1244,8 +1282,13 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     return false;
   }
 #elif defined(__APPLE__)
+#if defined(EOT_METAL)
+  if (!eot::platform::GetMetalRenderWindow(render_window))
+    return false;
+#else
   if (!eot::platform::PrepareMoltenVK() || !eot::platform::GetMetalRenderWindow(render_window))
     return false;
+#endif
 #else
   EOT_ERROR("Native window handles are not wired up for this platform");
   return false;
@@ -1263,6 +1306,8 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   }
 #endif
   s.render_iface = plume::CreateD3D12Interface();
+#elif defined(EOT_METAL)
+  s.render_iface = plume::CreateMetalInterface();
 #else
   s.render_iface = plume::CreateVulkanInterface();
 #endif

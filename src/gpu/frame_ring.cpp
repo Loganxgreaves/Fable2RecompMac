@@ -16,6 +16,8 @@
 
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
+#elif defined(EOT_METAL)
+#include <plume_metal.h>
 #else
 #include <plume_vulkan.h>
 #endif
@@ -216,15 +218,13 @@ void MaybeSubmitChunkLocked(VideoState &s) {
 
 namespace {
 
+#if !defined(EOT_D3D12) && !defined(EOT_METAL)
 VkFence TailFence(VideoState &s) {
-#if defined(EOT_D3D12)
-  return nullptr;
-#else
   if (!s.tail_fence)
     s.tail_fence = s.device->createCommandFence();
   return s.tail_fence ? static_cast<plume::VulkanCommandFence *>(s.tail_fence.get())->vk : VK_NULL_HANDLE;
-#endif
 }
+#endif
 
 // Reclaims the marker fence once it has signalled; true if the queue is idle.
 bool QueueIdleLocked(VideoState &s, bool wait) {
@@ -233,6 +233,22 @@ bool QueueIdleLocked(VideoState &s, bool wait) {
 #if defined(EOT_D3D12)
   (void)wait;
   return true;
+#elif defined(EOT_METAL)
+  if (!s.tail_fence_inflight || !s.tail_fence)
+    return false;
+  auto *mf = static_cast<plume::MetalCommandFence *>(s.tail_fence.get());
+  if (wait && s.tail_fence_is_last) {
+    s.queue->waitForCommandFence(s.tail_fence.get());
+  } else if (!mf->isSignaled()) {
+    return false;
+  }
+  mf->reset();
+  s.tail_fence_inflight = false;
+  if (s.tail_fence_is_last) {
+    s.tail_fence_is_last = false;
+    s.queue_idle = true;
+  }
+  return s.queue_idle;
 #else
   if (!s.tail_fence_inflight)
     return false;
@@ -273,7 +289,20 @@ void NoteQueueDrainedLocked(VideoState &s) {
 }
 
 void SubmitQueueMarkerLocked(VideoState &s) {
-#if !defined(EOT_D3D12)
+#if defined(EOT_METAL)
+  if (!REXCVAR_GET(fable2_destroy_when_queue_idle))
+    return;
+  QueueIdleLocked(s, false); // reclaim the previous marker if it signalled
+  if (s.tail_fence_inflight)
+    return;
+  if (!s.tail_fence)
+    s.tail_fence = s.device->createCommandFence();
+  if (!s.tail_fence)
+    return;
+  static_cast<plume::MetalCommandQueue *>(s.queue.get())->signalFence(s.tail_fence.get());
+  s.tail_fence_inflight = true;
+  s.tail_fence_is_last = true;
+#elif !defined(EOT_D3D12)
   if (!REXCVAR_GET(fable2_destroy_when_queue_idle))
     return;
   QueueIdleLocked(s, false); // reclaim the previous marker if it signalled
@@ -593,6 +622,9 @@ bool MakeChunk(Chunk &chunk, u64 size) {
   plume::RenderBufferDesc desc = plume::RenderBufferDesc::UploadBuffer(size + (1ull << 20));
   desc.flags = plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX |
                plume::RenderBufferFlag::CONSTANT;
+#if defined(EOT_METAL)
+  desc.flags |= plume::RenderBufferFlag::DEVICE_ADDRESSABLE;
+#endif
   chunk.buffer = CreateHostBuffer(s.device.get(), desc, "upload-ring");
   if (!chunk.buffer)
     return false;

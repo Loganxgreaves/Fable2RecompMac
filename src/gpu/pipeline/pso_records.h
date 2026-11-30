@@ -17,7 +17,7 @@ namespace eot::gpu {
 
 constexpr u32 kPsoCsvVersion = 4;
 
-#if defined(EOT_MVK)
+#if defined(EOT_MVK) || defined(EOT_METAL)
 constexpr u32 kPsoHoldMaxMs = 60000;
 #else
 constexpr u32 kPsoHoldMaxMs = 8000;

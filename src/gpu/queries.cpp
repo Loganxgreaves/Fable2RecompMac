@@ -28,7 +28,7 @@
 #include "gpu/device.h"
 #include "gpu/render_thread.h"
 #include "gpu/settings.h"
-#if !defined(EOT_D3D12)
+#if !defined(EOT_D3D12) && !defined(EOT_METAL)
 #include <plume_vulkan.h>
 #endif
 #include "gpu/trace.h"
@@ -134,11 +134,16 @@ namespace {
 // Queries stay inside the render pass unless fable2_query_break_pass; the
 // pass is then left bound (no restart around each query).
 bool QueriesBreakPass(VideoState &s) {
+#if defined(EOT_METAL)
+  (void)s;
+  return false;
+#else
   const bool brk = REXCVAR_GET(fable2_query_break_pass);
 #if !defined(EOT_D3D12)
   static_cast<plume::VulkanCommandList *>(s.command_list)->queriesEndRenderPass = brk;
 #endif
   return brk;
+#endif
 }
 }  // namespace
 
