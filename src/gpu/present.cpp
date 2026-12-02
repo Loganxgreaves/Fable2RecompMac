@@ -19,6 +19,8 @@
 #include <plume_render_interface.h>
 #include <dlfcn.h>
 #include <unordered_map>
+
+#include "gpu/pipeline/pipeline_disk_cache.h"
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
 #elif defined(EOT_METAL)
@@ -1213,6 +1215,10 @@ void Video::Present(u32 front_buffer_texture_va) {
     UploadRingNextCapturedFrame();
   }
   FrameLimitWait(s);
+  // Periodic pipeline cache save: the game can end hard, so waiting for
+  // Video::Shutdown would throw a session's worth of Metal pipeline builds
+  // away. This thread has just waited for its present, so the queue is idle.
+  eot::gpu::pipeline_cache::SaveIfDue(s.device.get());
   EOT_FRAME_MARK();
 }
 

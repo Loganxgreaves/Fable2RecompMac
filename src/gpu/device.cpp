@@ -6,6 +6,7 @@
 #include "gpu/gpu_timing.h"
 #include "gpu/memory_report.h"
 #include "gpu/pipeline/pipeline_cache.h"
+#include "gpu/pipeline/pipeline_disk_cache.h"
 #include "gpu/pipeline/pso_precache.h"
 
 #include <algorithm>
@@ -631,6 +632,19 @@ thread_local bool g_thread_sleeps_precisely = false;
 REXCVAR_DEFINE_DOUBLE(fable2_rt_budget_ms, 14.0, "Fable2",
                       "Native renderer (macOS): realtime computation budget of the rendering threads per 16.7 ms "
                       "(0 = user-interactive QoS, no realtime class)");
+
+// Fable 2: the Vulkan/Metal pipeline cache is what stops every launch (and
+// every new shader+state pair the camera sweeps past) from compiling its Metal
+// pipeline again. Plume creates the VkPipelineCache empty and nothing saved it,
+// so a launch rebuilt ~all of them: that is the multi-second hitch when moving
+// into a new view and the missing objects until the build finishes.
+REXCVAR_DEFINE_BOOL(fable2_pipeline_cache, true, "Fable2",
+                    "Native renderer: keep the compiled pipeline cache on disk between runs "
+                    "(off = every launch and every first-seen pipeline compiles again)");
+// How often the cache is written while playing. The game can end hard, so the
+// shutdown save alone is not enough; a build is worth keeping immediately.
+REXCVAR_DEFINE_INT32(fable2_pipeline_cache_save_s, 60, "Fable2",
+                     "Native renderer: seconds between pipeline cache saves (0 = only on shutdown)");
 
 bool PinThreadToPhysicalCore(u32 core, const char *what) {
 #if defined(_WIN32)
@@ -1321,6 +1335,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     return false;
   }
   s.backend_info = DescribeBackend(s.device.get());
+  eot::gpu::pipeline_cache::Load(s.device.get());
 
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
   for (u32 i = 0; i < kNumFrames; ++i) {
@@ -1476,6 +1491,9 @@ void Video::BeginShutdown() {
 
 void Video::Shutdown() {
   auto &s = state();
+  // Before the try_lock: a window close during a frame returns early above and
+  // would otherwise drop a session's worth of pipeline builds.
+  eot::gpu::pipeline_cache::Save(s.device.get());
   std::unique_lock lock(s.mutex, std::try_to_lock);
   if (!lock.owns_lock() && !s.quiesced) {
     EOT_WARN("Shutdown: renderer busy, skipping GPU drain");
