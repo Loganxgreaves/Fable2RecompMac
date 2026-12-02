@@ -75,6 +75,10 @@ function(fable2_apply_patch_series NAME PATCH_DIR)
         if(NOT _reset EQUAL 0)
             message(FATAL_ERROR "Could not reset thirdparty/${NAME}")
         endif()
+        # The series adds files (plume_metal_spirv.*); checkout does not remove
+        # untracked ones, so re-applying the same series fails with "already
+        # exists" until they go. Only this submodule, never its nested ones.
+        execute_process(COMMAND git -C "${_dir}" clean -fdq RESULT_VARIABLE _cleanup ERROR_QUIET)
     endif()
     execute_process(COMMAND git -C "${_dir}" apply ${_patches} RESULT_VARIABLE _applied)
     if(NOT _applied EQUAL 0)

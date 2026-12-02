@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Logan Greaves <loganxgreaves@users.noreply.github.com>
+Date: Wed, 3 Dec 2026 00:05:00 +0000
+Subject: [PATCH] Metal: render pass trace + MetalFX spatial upscaling
+
+Two Metal-backend gaps, measured on an M4 Air / macOS 26.6.
+
+1. Render pass trace. plume_vulkan.cpp bumps g_passBegins / g_bigPassBegins and
+   calls g_passTraceFn around every pass; the Metal backend did none of it, so
+   the renderer logged "0.0 render passes" and fable2_diag_pass_gpu produced no
+   attribution at all. In-world Metal now reports 70-75 passes a frame.
+
+2. MetalFX spatial upscaling. RenderCommandList gains
+   encodeSpatialUpscale(source, destination): the scaler writes the upscaled
+   frame straight into the destination (the drawable), so there is no
+   intermediate and no copy. False when the call is not an upscale, when the GPU
+   lacks MetalFX, or when the framework is absent, so existing blits are
+   untouched. The layer is created with framebufferOnly = NO, which a MetalFX
+   output into the drawable requires.
+
+   Two traps worth recording: the swap chain hands out MetalDrawable objects, not
+   MetalTexture ones (their mtl is a CA::MetalDrawable), so the texture must be
+   reached through ExtendedRenderTexture::getTexture(); and plume_metal.cpp is
+   plain C++ (metal-cpp), so the Objective-C part lives in
+   plume_metal_metalfx.mm.
+
+Verified on an M4 Air: 1280x720 internal -> 2560x1440 drawable, image correct,
+no hangs (the earlier framebufferOnly blit attempt deadlocked inside
+copyFromTexture:toTexture:).
+
+---
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -18,6 +18,10 @@
+ #include <mutex>
+ 
+ #include "plume_metal.h"
++
++#if defined(PLUME_HAS_METALFX)
++#include "plume_metal_metalfx.h"
++#endif
+ #ifdef PLUME_METAL_SPIRV_CROSS_ENABLED
+ #include "plume_metal_spirv.h"
+ #endif
+@@ -28,6 +32,34 @@
+ }
+ 
+ namespace plume {
++
++// Pass instrumentation, defined in plume_vulkan.cpp and read by the renderer's
++// [passes] / [pass-gpu] diagnostics. The Metal backend never fed them, so it
++// reported 0 render passes a frame and per-pass GPU timing produced nothing.
++extern std::atomic<bool> g_passTrace;
++extern void (*g_passTraceFn)(bool begin, uint32_t width, uint32_t height, uint32_t attachments,
++                             const void *caller);
++extern std::atomic<uint64_t> g_passBegins;
++extern std::atomic<uint64_t> g_bigPassBegins;
++
++namespace {
++void tracePassBegin(const MetalFramebuffer *fb) {
++    if (fb == nullptr)
++        return;
++    g_passBegins.fetch_add(1, std::memory_order_relaxed);
++    if (uint64_t(fb->width) * fb->height >= 2000000ull)
++        g_bigPassBegins.fetch_add(1, std::memory_order_relaxed);
++    if (g_passTrace.load(std::memory_order_relaxed) && g_passTraceFn != nullptr) {
++        const uint32_t att = uint32_t(fb->colorAttachments.size()) +
++                             (fb->depthAttachment.format != RenderFormat::UNKNOWN ? 1u : 0u);
++        g_passTraceFn(true, fb->width, fb->height, att, nullptr);
++    }
++}
++void tracePassEnd(const MetalFramebuffer *fb) {
++    if (fb != nullptr && g_passTrace.load(std::memory_order_relaxed) && g_passTraceFn != nullptr)
++        g_passTraceFn(false, fb->width, fb->height, 0, nullptr);
++}
++}  // namespace
+     // MARK: - Constants
+ 
+     static constexpr size_t MAX_DRAWABLES = 3;
+@@ -2062,6 +2094,11 @@
+     MetalSwapChain::MetalSwapChain(MetalCommandQueue *commandQueue, const RenderSwapChainDesc &desc) {
+         MetalAutoreleasePool releasePool;
+         this->layer = static_cast<CA::MetalLayer*>(desc.renderWindow.view);
++        // MetalFX writes the upscaled frame into the drawable with a blit, and a
++        // CAMetalLayer defaults to framebufferOnly = YES, which allows the drawable
++        // to be a render target attachment only: blitting into it raises a Metal
++        // validation failure (seen as a hang inside copyFromTexture:toTexture:).
++        layer->setFramebufferOnly(false);
+         layer->setDevice(commandQueue->device->mtl);
+         layer->setPixelFormat(mapPixelFormat(desc.format));
+ 
+@@ -3794,6 +3831,7 @@
+ 
+         if (activeRenderEncoder == nullptr) {
+             activeFramebuffer = targetFramebuffer;
++            tracePassBegin(targetFramebuffer);
+             // target frame buffer & sample positions affect the descriptor
+             MTL::RenderPassDescriptor *renderDescriptor = MTL::RenderPassDescriptor::renderPassDescriptor();
+ 
+@@ -3995,6 +4033,7 @@
+ 
+     void MetalCommandList::endActiveRenderEncoder() {
+         if (activeRenderEncoder != nullptr) {
++            tracePassEnd(activeFramebuffer);
+             bindEncoderResources(activeRenderEncoder, false);
+             barrierUpdate(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+             if (hasTimestamps) {
+@@ -4785,4 +4824,46 @@
+         std::unique_ptr<MetalInterface> createdInterface = std::make_unique<MetalInterface>();
+         return createdInterface->isValid() ? std::move(createdInterface) : nullptr;
+     }
++
++    // MetalFX spatial upscaling: the scene is rendered at the internal resolution and
++    // this replaces the filter the caller would use to stretch it to the window. The
++    // Objective-C part (no metal-cpp bindings exist for MetalFX) lives in
++    // plume_metal_metalfx.mm. False when it is not an upscale, or the GPU cannot do
++    // it, so the caller keeps its own blit.
++    bool MetalCommandList::encodeSpatialUpscale(RenderTexture *source, RenderTexture *destination) {
++#if defined(PLUME_HAS_METALFX)
++        // Never static_cast these to MetalTexture: a swap chain texture is a
++        // MetalDrawable (its mtl is a CA::MetalDrawable, not an MTL::Texture), so the
++        // virtual getTexture() is the only correct way to reach the real texture.
++        // ExtendedRenderTexture is the common base of MetalTexture and MetalDrawable
++        // and is the only one that exposes the underlying MTL::Texture.
++        auto *src_ext = static_cast<ExtendedRenderTexture *>(source);
++        auto *dst_ext = static_cast<ExtendedRenderTexture *>(destination);
++        MTL::Texture *src_texture = src_ext != nullptr ? src_ext->getTexture() : nullptr;
++        MTL::Texture *dst_texture = dst_ext != nullptr ? dst_ext->getTexture() : nullptr;
++        if (src_texture == nullptr || dst_texture == nullptr)
++            return false;
++        if (mtl == nullptr || device == nullptr || device->mtl == nullptr)
++            return false;
++
++        const uint32_t in_w = static_cast<uint32_t>(src_texture->width());
++        const uint32_t in_h = static_cast<uint32_t>(src_texture->height());
++        const uint32_t out_w = static_cast<uint32_t>(dst_texture->width());
++        const uint32_t out_h = static_cast<uint32_t>(dst_texture->height());
++        if (in_w == 0 || in_h == 0 || out_w <= in_w || out_h <= in_h)
++            return false;  // not an upscale
++
++        // MetalFX encodes passes of its own into the command buffer, so nothing else
++        // may be open when it runs.
++        endActiveRenderEncoder();
++        endActiveBlitEncoder();
++        return metalFXSpatialUpscale(device->mtl, mtl, src_texture, dst_texture, in_w, in_h, out_w,
++                                     out_h, uint32_t(src_texture->pixelFormat()),
++                                     uint32_t(dst_texture->pixelFormat()));
++#else
++        (void)source; (void)destination;
++        return false;
++#endif
++    }
++
+ }
+--- a/plume_metal.h
++++ b/plume_metal.h
+@@ -493,6 +493,7 @@
+         void clearDrawCalls();
+         void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) override;
+         void dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) override;
++        bool encodeSpatialUpscale(RenderTexture *source, RenderTexture *destination) override;
+         void traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) override;
+         void drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) override;
+         void drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) override;
+--- a/plume_render_interface.h
++++ b/plume_render_interface.h
+@@ -119,6 +119,14 @@
+         virtual void dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) = 0;
+         virtual void traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) = 0;
+         virtual void drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) = 0;
++
++        // Hardware upscale of one texture into another (MetalFX spatial on Apple
++        // Silicon). False when the backend has no such path, so the caller keeps
++        // its own filtered blit.
++        virtual bool encodeSpatialUpscale(RenderTexture *source, RenderTexture *destination) {
++            (void)source; (void)destination;
++            return false;
++        }
+         virtual void drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) = 0;
+         virtual void setPipeline(const RenderPipeline *pipeline) = 0;
+         virtual void setComputePipelineLayout(const RenderPipelineLayout *pipelineLayout) = 0;
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -118,6 +118,17 @@
+         target_compile_definitions(plume PRIVATE PLUME_APPLE_RETINA_ENABLED)
+     endif()
+ 
++    # MetalFX spatial upscaling: a system framework (macOS 13+), no extra headers.
++    # MetalFX has no metal-cpp bindings, so its Objective-C part is a separate
++    # Objective-C++ file (plume_metal_metalfx.mm) behind a C++ shim.
++    find_library(PLUME_METALFX_LIBRARY MetalFX)
++    if(PLUME_METALFX_LIBRARY)
++        target_compile_definitions(plume PRIVATE PLUME_HAS_METALFX=1)
++        target_link_libraries(plume PRIVATE ${PLUME_METALFX_LIBRARY})
++        target_sources(plume PRIVATE plume_metal_metalfx.mm plume_metal_metalfx.h)
++        message(STATUS "Plume - MetalFX: ${PLUME_METALFX_LIBRARY}")
++    endif()
++
+     target_include_directories(plume PUBLIC
+         ${CMAKE_CURRENT_SOURCE_DIR}/contrib/metal-cpp
+     )
+--- /dev/null
++++ b/plume_metal_metalfx.h
+@@ -0,0 +1,18 @@
++// plume_metal_metalfx.h
++// MetalFX spatial upscaling for the Metal backend, implemented in
++// plume_metal_metalfx.mm (Objective-C++: MetalFX has no metal-cpp bindings).
++#pragma once
++
++#include <cstdint>
++
++namespace plume {
++
++// Upscales `source` into `destination` with MTLFXSpatialScaler and a 1:1 copy.
++// Pointers are opaque MTL::Device / MTL::CommandBuffer / MTL::Texture objects;
++// the two formats are MTL::PixelFormat values. Returns false when MetalFX is
++// unavailable or the encode failed, so the caller can keep its own blit.
++bool metalFXSpatialUpscale(void *device, void *command_buffer, void *source, void *destination,
++                           uint32_t in_width, uint32_t in_height, uint32_t out_width,
++                           uint32_t out_height, uint32_t color_format, uint32_t output_format);
++
++}  // namespace plume
+--- /dev/null
++++ b/plume_metal_metalfx.mm
+@@ -0,0 +1,86 @@
++// plume_metal_metalfx.mm
++// MetalFX spatial upscaling for the Metal backend.
++//
++// The rest of plume_metal.cpp is plain C++ built on metal-cpp, and MetalFX has no
++// metal-cpp bindings, so the Objective-C part lives here and crosses the boundary
++// through void pointers (metal-cpp objects are the Objective-C objects).
++#include "plume_metal_metalfx.h"
++
++#include <Metal/Metal.hpp>
++#include <cstdio>
++
++#import <MetalFX/MetalFX.h>
++
++namespace plume {
++
++namespace {
++
++struct SpatialUpscaler {
++    id<MTLFXSpatialScaler> scaler = nil;
++    uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
++    uint32_t color_format = 0, output_format = 0;
++    bool unsupported = false;
++};
++
++// One scaler for the whole backend: the present path has a single input/output
++// size, and a resize simply rebuilds it.
++SpatialUpscaler g_upscaler;
++
++}  // namespace
++
++bool metalFXSpatialUpscale(void *device, void *command_buffer, void *source, void *destination,
++                           uint32_t in_width, uint32_t in_height, uint32_t out_width,
++                           uint32_t out_height, uint32_t color_format, uint32_t output_format) {
++    if (device == nullptr || command_buffer == nullptr || source == nullptr || destination == nullptr)
++        return false;
++    if (g_upscaler.unsupported)
++        return false;
++
++    id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
++    const bool rebuild = g_upscaler.scaler == nil || g_upscaler.in_w != in_width ||
++                         g_upscaler.in_h != in_height || g_upscaler.out_w != out_width ||
++                         g_upscaler.out_h != out_height || g_upscaler.color_format != color_format ||
++                         g_upscaler.output_format != output_format;
++    if (rebuild) {
++        if (![MTLFXSpatialScalerDescriptor supportsDevice:dev]) {
++            g_upscaler.unsupported = true;
++            return false;
++        }
++        if (g_upscaler.scaler != nil) {
++            [g_upscaler.scaler release];
++            g_upscaler.scaler = nil;
++        }
++
++        MTLFXSpatialScalerDescriptor *desc = [MTLFXSpatialScalerDescriptor new];
++        desc.inputWidth = in_width;
++        desc.inputHeight = in_height;
++        desc.outputWidth = out_width;
++        desc.outputHeight = out_height;
++        desc.colorTextureFormat = static_cast<MTLPixelFormat>(color_format);
++        desc.outputTextureFormat = static_cast<MTLPixelFormat>(output_format);
++        // The guest image is gamma-encoded, so perceptual is the matching mode.
++        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++        g_upscaler.scaler = [desc newSpatialScalerWithDevice:dev];
++        [desc release];
++        if (g_upscaler.scaler == nil)
++            return false;
++
++        g_upscaler.in_w = in_width;
++        g_upscaler.in_h = in_height;
++        g_upscaler.out_w = out_width;
++        g_upscaler.out_h = out_height;
++        g_upscaler.color_format = color_format;
++        g_upscaler.output_format = output_format;
++        fprintf(stderr, "[metalfx] spatial upscale %ux%u -> %ux%u\n", in_width, in_height, out_width,
++                out_height);
++    }
++
++    // The destination is the drawable, so the scaler writes it directly: no
++    // intermediate and no copy (the layer has framebufferOnly = NO for this).
++    g_upscaler.scaler.colorTexture = (__bridge id<MTLTexture>)source;
++    g_upscaler.scaler.outputTexture = (__bridge id<MTLTexture>)destination;
++    [g_upscaler.scaler encodeToCommandBuffer:(__bridge id<MTLCommandBuffer>)command_buffer];
++    return true;
++}
++
++}  // namespace plume

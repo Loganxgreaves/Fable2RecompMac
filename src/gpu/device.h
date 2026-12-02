@@ -463,6 +463,13 @@ struct VideoState {
   uint16_t gamma_pwl[3][128][2] = {}; // D3DPWLGAMMA: {base, delta} per channel
   bool gamma_lut_dirty = false;
   HostTexture gamma_lut;
+
+  // MetalFX: the guest frame is drawn 1:1 into this at the internal resolution and
+  // the scaler stretches it to the swap chain (rebuilt when the size changes).
+  HostTexture metalfx_src;
+  std::unique_ptr<plume::RenderFramebuffer> metalfx_fb;
+  u32 metalfx_w = 0;
+  u32 metalfx_h = 0;
   u32 last_front_buffer_va = 0;
 
   std::atomic<bool> pending_up_armed{false};

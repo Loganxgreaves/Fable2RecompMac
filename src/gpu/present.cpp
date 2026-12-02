@@ -72,6 +72,9 @@ REXCVAR_DEFINE_INT32(fable2_debug_present_spin_us, 0, "Fable2", "Debug: busy-wai
 REXCVAR_DEFINE_BOOL(fable2_present_pipelined, true, "Fable2",
                     "Native renderer: the game's rendering thread may start its next frame while the render "
                     "thread finishes this one (Present waits for the previous frame's present only)");
+REXCVAR_DEFINE_BOOL(fable2_metalfx, true, "Fable2",
+                    "Native renderer (Metal): stretch the internal image to the window with the MetalFX "
+                    "spatial scaler instead of a bilinear blit (falls back when unavailable)");
 REXCVAR_DEFINE_BOOL(fable2_barrier_keeps_pass, true, "Fable2",
                     "Native renderer (MoltenVK): layout changes of textures not attached to the render pass keep the pass");
 REXCVAR_DEFINE_BOOL(fable2_diag_pass_gpu, false, "Fable2",
@@ -926,6 +929,44 @@ void FrameLimitWait(const VideoState &s) {
 REXCVAR_DEFINE_BOOL(fable2_present_guest_memory, false, "Fable2",
                     "Debug: present the front buffer from guest memory (videos written by the CPU)");
 
+// MetalFX source: a render target at the internal (guest x render scale) size. The
+// scaler reads it and writes the swap chain texture, so the blit that used to
+// stretch straight to the window draws 1:1 into this instead.
+plume::RenderFramebuffer *EnsureMetalFXSourceLocked(VideoState &s, u32 width, u32 height) {
+  if (s.metalfx_fb && s.metalfx_w == width && s.metalfx_h == height)
+    return s.metalfx_fb.get();
+  s.metalfx_fb.reset();
+  s.metalfx_src.texture.reset();
+  s.metalfx_w = s.metalfx_h = 0;
+  plume::RenderTextureDesc td;
+  td.dimension = plume::RenderTextureDimension::TEXTURE_2D;
+  td.width = width;
+  td.height = height;
+  td.depth = 1;
+  td.mipLevels = 1;
+  td.arraySize = 1;
+  td.format = plume::RenderFormat::B8G8R8A8_UNORM;
+  td.flags = plume::RenderTextureFlag::RENDER_TARGET;
+  td.committed = true;
+  s.metalfx_src.texture = CreateHostTexture(s.device.get(), td, "metalfx-src");
+  if (!s.metalfx_src.texture) {
+    EOT_WARN("[present] MetalFX: cannot create the {}x{} intermediate; keeping the blit", width, height);
+    return nullptr;
+  }
+  const plume::RenderTexture *attachments[1] = {s.metalfx_src.texture.get()};
+  plume::RenderFramebufferDesc fb_desc(attachments, 1);
+  s.metalfx_fb = s.device->createFramebuffer(fb_desc);
+  if (!s.metalfx_fb) {
+    EOT_WARN("[present] MetalFX: cannot create the framebuffer; keeping the blit");
+    s.metalfx_src.texture.reset();
+    return nullptr;
+  }
+  s.metalfx_w = width;
+  s.metalfx_h = height;
+  EOT_INFO("[present] MetalFX: {}x{} intermediate, upscaled to the swap chain", width, height);
+  return s.metalfx_fb.get();
+}
+
 void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   UploadRingFramePresented();
   EOT_CPU_ZONE("PresentLocked");
@@ -1043,11 +1084,33 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
                           SamplingSwizzle(*front, front->fetch[3] >> 1));
     cmd->setFramebuffer(s.swap_framebuffers[image].get());
   }
+  // MetalFX path: draw 1:1 into the internal-size intermediate, then let the scaler
+  // do the upscale once the overlay is on top.
+  const u32 internal_w = front ? front->host.width : 0;
+  const u32 internal_h = front ? front->host.height : 0;
+  plume::RenderFramebuffer *blit_target = s.swap_framebuffers[image].get();
+  bool metalfx = false;
+  if (REXCVAR_GET(fable2_metalfx) && src_index != kInvalidDescriptorIndex && internal_w && internal_h &&
+      (internal_w < static_cast<u32>(out_w) || internal_h < static_cast<u32>(out_h))) {
+    if (plume::RenderFramebuffer *fx = EnsureMetalFXSourceLocked(s, internal_w, internal_h)) {
+      blit_target = fx;
+      metalfx = true;
+    }
+  }
+  if (metalfx) {
+    cmd->setFramebuffer(blit_target);
+    s.bound_pipeline = nullptr;
+  }
+  // The fit rect is in output pixels; the intermediate is in internal pixels.
+  const float internal_scale_x = metalfx ? static_cast<float>(internal_w) / out_w : 1.0f;
+  const float internal_scale_y = metalfx ? static_cast<float>(internal_h) / out_h : 1.0f;
   if (src_index != kInvalidDescriptorIndex) {
-    plume::RenderViewport vp(fit_x, fit_y, fit_w, fit_h, 0.0f, 1.0f);
-    plume::RenderRect sc(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
-                         static_cast<i32>(fit_x + fit_w),
-                         static_cast<i32>(fit_y + fit_h));
+    plume::RenderViewport vp(fit_x * internal_scale_x, fit_y * internal_scale_y,
+                             fit_w * internal_scale_x, fit_h * internal_scale_y, 0.0f, 1.0f);
+    plume::RenderRect sc(static_cast<i32>(fit_x * internal_scale_x),
+                         static_cast<i32>(fit_y * internal_scale_y),
+                         static_cast<i32>((fit_x + fit_w) * internal_scale_x),
+                         static_cast<i32>((fit_y + fit_h) * internal_scale_y));
     cmd->setViewports(&vp, 1);
     cmd->setScissors(&sc, 1);
     plume::RenderPipeline *pso = GetBlitPipeline(s, plume::RenderFormat::B8G8R8A8_UNORM);
@@ -1086,9 +1149,17 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     const plume::RenderRect full_scissor(0, 0, static_cast<i32>(out_w), static_cast<i32>(out_h));
     cmd->setViewports(&full, 1);
     cmd->setScissors(&full_scissor, 1);
-    RunOverlayDrawHook(cmd, s.swap_framebuffers[image].get(), out_w, out_h);
+    RunOverlayDrawHook(cmd, blit_target, out_w, out_h);
     s.bound_pipeline = nullptr;
     s.bound_framebuffer = nullptr;
+  }
+
+  if (metalfx) {
+    s.bound_pipeline = nullptr;
+    s.bound_framebuffer = nullptr;
+    if (!cmd->encodeSpatialUpscale(s.metalfx_src.texture.get(), back))
+      EOT_WARN("[present] MetalFX upscale unavailable at {}x{} -> {}x{}", internal_w, internal_h,
+               static_cast<u32>(out_w), static_cast<u32>(out_h));
   }
 
   plume::RenderTextureBarrier to_present(back, plume::RenderTextureLayout::PRESENT);
