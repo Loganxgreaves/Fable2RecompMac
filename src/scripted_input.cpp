@@ -179,6 +179,132 @@ void PollScriptLocked(Player &p) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// Recording: a human plays the menus once with a controller, and what they pressed comes back out as
+// a script this file's own parser can replay (`input_now`).
+//
+// WHY: this build has no keyboard bindings at all (the SDK we link carries no MnkInputDriver), so the
+// only way to automate the front end is pad input — and the front end's order is not something to
+// guess at. Guessing ended two trials in "Title terminated; hard-exiting process": a wrong button on
+// the title menu selects Quit.
+//
+// Enabled by FABLE2_INPUT_RECORD=1 (writes input_record.txt beside the executable) or by giving it a
+// path. Runs are emitted as NAME:durMs tokens, `&`-joined, WAIT for quiet, exactly as PollScriptLocked
+// reads them.
+namespace {
+
+struct PadRecorder {
+  bool wanted = false;
+  std::FILE *out = nullptr;
+  uint16_t last_buttons = 0;
+  int16_t last_lx = 0, last_ly = 0, last_rx = 0, last_ry = 0;
+  int64_t run_started = 0;
+  bool started = false;
+  std::mutex mutex;
+};
+
+PadRecorder &recorder() {
+  static PadRecorder r;
+  return r;
+}
+
+const char *StickName(int16_t lx, int16_t ly, int16_t rx, int16_t ry, char *buf, size_t len) {
+  // The vocabulary holds full deflections only, which is what a menu needs and what the parser plays.
+  // A QUARTER OF FULL, not half. The script vocabulary only has full deflections, so a gentle push
+  // that never crossed 16384 was recorded as nothing at all and replayed as nothing at all — the
+  // replay would sit still while the recording showed the player moving. Anything past a quarter is
+  // something the player meant, and the parser plays it as the full push it stands for.
+  constexpr int16_t kDeflect = 8192;
+  buf[0] = 0;
+  const struct {
+    int16_t v;
+    const char *name;
+  } axes[] = {{ly, "LY+"}, {ly, "LY-"}, {lx, "LX+"}, {lx, "LX-"}, {rx, "RX+"}, {rx, "RX-"}, {ry, "RY+"}, {ry, "RY-"}};
+  (void)axes;
+  if (ly <= -kDeflect) std::strncat(buf, "&LY+", len - std::strlen(buf) - 1);
+  if (ly >= kDeflect) std::strncat(buf, "&LY-", len - std::strlen(buf) - 1);
+  if (lx <= -kDeflect) std::strncat(buf, "&LX+", len - std::strlen(buf) - 1);
+  if (lx >= kDeflect) std::strncat(buf, "&LX-", len - std::strlen(buf) - 1);
+  if (ry <= -kDeflect) std::strncat(buf, "&RY+", len - std::strlen(buf) - 1);
+  if (ry >= kDeflect) std::strncat(buf, "&RY-", len - std::strlen(buf) - 1);
+  if (rx <= -kDeflect) std::strncat(buf, "&RX+", len - std::strlen(buf) - 1);
+  if (rx >= kDeflect) std::strncat(buf, "&RX-", len - std::strlen(buf) - 1);
+  return buf;
+}
+
+void EmitRunLocked(PadRecorder &r, uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry, int64_t now) {
+  if (!r.out || !r.started) return;
+  const int64_t dur = now - r.run_started;
+  if (dur <= 0) return;
+  char names[128] = {0};
+  char stick[64];
+  static const struct {
+    uint16_t bit;
+    const char *name;
+  } kButtons[] = {{0x0001, "DUP"}, {0x0002, "DDOWN"}, {0x0004, "DLEFT"}, {0x0008, "DRIGHT"},
+                  {0x0010, "START"}, {0x0020, "BACK"}, {0x0040, "LS"}, {0x0080, "RS"},
+                  {0x0100, "LB"}, {0x0200, "RB"}, {0x1000, "A"}, {0x2000, "B"},
+                  {0x4000, "X"}, {0x8000, "Y"}};
+  for (const auto &b : kButtons) {
+    if ((buttons & b.bit) == 0) continue;
+    if (names[0]) std::strncat(names, "&", sizeof(names) - std::strlen(names) - 1);
+    std::strncat(names, b.name, sizeof(names) - std::strlen(names) - 1);
+  }
+  const char *stick_names = StickName(lx, ly, rx, ry, stick, sizeof(stick));
+  if (names[0] == 0 && stick_names[0] == 0) {
+    std::fprintf(r.out, "WAIT:%lld ", static_cast<long long>(dur));
+  } else {
+    std::fprintf(r.out, "%s%s:%lld ", names, stick_names, static_cast<long long>(dur));
+  }
+  std::fflush(r.out);
+}
+
+/// Records the state the pad actually reported this poll, emitting the previous run when it changes.
+void RecordPoll(const rex::input::X_INPUT_STATE *state) {
+  PadRecorder &r = recorder();
+  if (!r.wanted || state == nullptr) return;
+  const uint16_t buttons = static_cast<uint16_t>(state->gamepad.buttons);
+  const int16_t lx = static_cast<int16_t>(state->gamepad.thumb_lx);
+  const int16_t ly = static_cast<int16_t>(state->gamepad.thumb_ly);
+  const int16_t rx = static_cast<int16_t>(state->gamepad.thumb_rx);
+  const int16_t ry = static_cast<int16_t>(state->gamepad.thumb_ry);
+  std::lock_guard lock(r.mutex);
+  if (!r.out) {
+    const char *want = std::getenv("FABLE2_INPUT_RECORD");
+    const std::string path = (want != nullptr && *want != 0 && std::strcmp(want, "1") != 0)
+                                 ? std::string(want)
+                                 : (rex::filesystem::GetExecutableFolder() / "input_record.txt").string();
+    r.out = std::fopen(path.c_str(), "w");
+    if (r.out == nullptr) {
+      r.wanted = false;
+      return;
+    }
+    std::fprintf(r.out, "# replay: paste this file into input_now\n");
+  }
+  const int64_t now = NowMs(player());
+  if (!r.started) {
+    r.started = true;
+    r.run_started = now;
+    r.last_buttons = buttons;
+    r.last_lx = lx; r.last_ly = ly; r.last_rx = rx; r.last_ry = ry;
+    return;
+  }
+  if (buttons != r.last_buttons || lx != r.last_lx || ly != r.last_ly || rx != r.last_rx || ry != r.last_ry) {
+    EmitRunLocked(r, r.last_buttons, r.last_lx, r.last_ly, r.last_rx, r.last_ry, now);
+    r.run_started = now;
+    r.last_buttons = buttons;
+    r.last_lx = lx; r.last_ly = ly; r.last_rx = rx; r.last_ry = ry;
+  }
+}
+
+void StartRecorderIfWanted() {
+  PadRecorder &r = recorder();
+  const char *want = std::getenv("FABLE2_INPUT_RECORD");
+  r.wanted = want != nullptr && *want != 0;
+}
+
+}  // namespace
+
 extern "C" REX_FUNC(__imp__XamInputGetState) {
   const uint32_t user_index = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -194,6 +320,8 @@ extern "C" REX_FUNC(__imp__XamInputGetState) {
   auto *is = static_cast<rex::input::InputSystem *>(REX_KERNEL_STATE()->emulator()->input_system());
   // Pad 0 only, as the SDK pins every user to 0.
   X_RESULT result = is ? is->GetState(0, state) : X_ERROR_DEVICE_NOT_CONNECTED;
+  StartRecorderIfWanted();
+  RecordPoll(state);
 
   Player &p = player();
   std::lock_guard lock(p.mutex);
