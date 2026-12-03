@@ -77,6 +77,9 @@ REXCVAR_DEFINE_INT32(fable2_debug_present_spin_us, 0, "Fable2", "Debug: busy-wai
 REXCVAR_DEFINE_BOOL(fable2_present_pipelined, true, "Fable2",
                     "Native renderer: the game's rendering thread may start its next frame while the render "
                     "thread finishes this one (Present waits for the previous frame's present only)");
+REXCVAR_DEFINE_INT32(fable2_slow_frame_ms, 0, "Fable2",
+                     "Diagnostic: log any frame slower than this (ms) with its per-frame draw count, "
+                     "to attribute the spikes the 600-frame averages hide (0 = off)");
 REXCVAR_DEFINE_BOOL(fable2_metalfx, true, "Fable2",
                     "Native renderer (Metal): stretch the internal image to the window with the MetalFX "
                     "spatial scaler instead of a bilinear blit (falls back when unavailable)");
@@ -1325,6 +1328,21 @@ void Video::Present(u32 front_buffer_texture_va) {
     UploadRingNextCapturedFrame();
   }
   FrameLimitWait(s);
+  // fable2_slow_frame_ms: the [perf] line averages 600 frames, which hides the 20-30 ms spikes that
+  // are what actually gets felt. Log them individually with the one number needed to tell a
+  // streaming spike (many draws) from a CPU/present spike (normal draws).
+  if (const i32 slow_ms = REXCVAR_GET(fable2_slow_frame_ms); slow_ms > 0) {
+    static auto last_frame = std::chrono::steady_clock::now();
+    static u64 last_draws = 0;
+    const auto now = std::chrono::steady_clock::now();
+    const f64 wall_ms = std::chrono::duration<f64, std::milli>(now - last_frame).count();
+    last_frame = now;
+    const u64 draws = s.perf.draws - last_draws;
+    last_draws = s.perf.draws;
+    if (wall_ms >= slow_ms)
+      EOT_WARN("[slow] frame {} wall {:.1f} ms | {} draws this frame", s.guest_frames, wall_ms,
+               draws);
+  }
   // Periodic pipeline cache save: the game can end hard, so waiting for
   // Video::Shutdown would throw a session's worth of Metal pipeline builds
   // away. This thread has just waited for its present, so the queue is idle.
