@@ -774,13 +774,17 @@ void LogPerfLocked(VideoState &s) {
           ResetPassDrawCounter();
         } else {
           const u64 draws = TakePassDrawCounter();
-          EOT_INFO("[passdraws] {}x{} att {} draws {}", w, h, attachments, draws);
+          const auto hashes = TakePassDrawHashes();
+          std::string hash_list;
+          for (const auto &[ps_hash, vs_hash] : hashes)
+            hash_list += std::format(" ps{:016x}vs{:016x}", ps_hash, vs_hash);
+          EOT_INFO("[passdraws] {}x{} att {} draws {}{}", w, h, attachments, draws, hash_list);
 #if defined(__APPLE__)
           // Name the caller of a big zero-draw pass: that is what a copy/clear is, and the
           // stack is the only thing that says which of them emitted it. Throttled, because
           // there are ~70 passes a frame.
           static int named = 0;
-          if (draws == 0 && static_cast<u64>(w) * h >= 800000ull && named < 400) {
+          if (draws <= 1 && static_cast<u64>(w) * h >= 800000ull && named < 400) {
             ++named;
             void *frames[32] = {};
             const int count = ::backtrace(frames, 32);
@@ -804,8 +808,11 @@ void LogPerfLocked(VideoState &s) {
             frame = state().guest_frames;
             ordinal = 0;
           }
+          // The ordinal is in the tag so an expensive pass can be matched to the [passdraws] line for
+          // the same pass (same order, same frame). Without it the profile says "1120x768 att 2" and
+          // nothing about which of the three same-sized passes that is.
           GpuTimingDiagMark(state(), state().command_list,
-                            std::format("{}x{} att {}", w, h, attachments), true);
+                            std::format("{}x{} att {} #{}", w, h, attachments, ordinal), true);
           ++ordinal;
         }
         return;

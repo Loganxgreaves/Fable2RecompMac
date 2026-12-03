@@ -225,6 +225,12 @@ namespace eot::gpu {
 namespace {
 // Draws since the last render pass began; see fable2_diag_pass_draws.
 std::atomic<u64> g_draws_since_pass{0};
+// The first few shader hashes of the current pass. The per-pass GPU profile can say "1120x768 att 2,
+// 7.4 ms, one draw" and still not say WHICH pass that is, because three passes share that size. The
+// hashes of the draws inside the pass do name it: they match the guest's shaders and the port's own
+// resolve/copy pipelines.
+std::mutex g_pass_hashes_mutex;
+std::vector<std::pair<u64, u64>> g_pass_hashes;
 }  // namespace
 
 namespace {
@@ -5011,7 +5017,18 @@ void ExecuteDraw(u32 device_va, u32 prim, GeometryPlan &geom,
 
 }
 
-void ResetPassDrawCounter() { g_draws_since_pass.store(0, std::memory_order_relaxed); }
+void ResetPassDrawCounter() {
+  g_draws_since_pass.store(0, std::memory_order_relaxed);
+  std::lock_guard lock(g_pass_hashes_mutex);
+  g_pass_hashes.clear();
+}
+
+std::vector<std::pair<u64, u64>> TakePassDrawHashes() {
+  std::lock_guard lock(g_pass_hashes_mutex);
+  std::vector<std::pair<u64, u64>> out;
+  out.swap(g_pass_hashes);
+  return out;
+}
 
 u64 TakePassDrawCounter() { return g_draws_since_pass.exchange(0, std::memory_order_relaxed); }
 
@@ -5019,6 +5036,12 @@ void ReplayDrawLocked(VideoState &s, const DrawPacket &pk) {
   if (!s.ready)
     return;
   g_draws_since_pass.fetch_add(1, std::memory_order_relaxed);
+  if (REXCVAR_QUERY(bool, fable2_diag_pass_draws)) {
+    std::lock_guard lock(g_pass_hashes_mutex);
+    if (g_pass_hashes.size() < 4)
+      g_pass_hashes.emplace_back(pk.ps != nullptr ? pk.ps->hash : 0ull,
+                                 pk.vs != nullptr ? pk.vs->hash : 0ull);
+  }
   // Subsystem attribution: one count per draw, keyed by the shaders it uses.
   if (REXCVAR_GET(fable2_shader_histogram)) {
     std::lock_guard lock(g_shader_hist_mutex);

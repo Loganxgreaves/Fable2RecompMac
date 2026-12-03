@@ -5,6 +5,8 @@
 #pragma once
 
 #include <atomic>
+#include <utility>
+#include <vector>
 
 #include <rex/types.h>
 
@@ -26,6 +28,7 @@ void DumpShaderHistogramAndReset();
 /// Diagnostic (fable2_diag_pass_draws): draws recorded since the last render pass began.
 void ResetPassDrawCounter();
 u64 TakePassDrawCounter();
+std::vector<std::pair<u64, u64>> TakePassDrawHashes();
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk);
 
 // Xbox 360 Z-pass emulation (render thread): the trigger draw samples a depth
