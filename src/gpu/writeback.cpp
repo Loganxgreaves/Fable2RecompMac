@@ -280,6 +280,19 @@ void CompleteWritebacksNowLocked(VideoState &s) {
   const size_t pending = g_pending.size();
   WritebacksSlotRecycledLocked(s, cur);
   const u64 t3 = PerfNow();
+  {
+    // The queue drain, when it is slow, is the freeze: the game reads the writeback immediately, so every
+    // queued writeback submits the open list and waits on the GPU fence, and a burst of them (the hero
+    // mask during character work: 33 in one second) drains the queue 33 times. Log only the slow ones so
+    // a normal session stays quiet.
+    const f64 wait_ms = static_cast<f64>(t2 - t1) * PerfMsPerTick();
+    if (wait_ms >= 20.0)
+      EOT_WARN("[writeback] frame {}: {} writeback(s) pending, GPU drain {:.1f} ms (submit {:.1f}, "
+               "copy-out {:.1f})",
+               s.guest_frames, static_cast<u32>(g_pending.size()), wait_ms,
+               static_cast<f64>(t1 - t0) * PerfMsPerTick(),
+               static_cast<f64>(t3 - t2) * PerfMsPerTick());
+  }
   static u64 last_frame = ~0ull;
   static u32 in_frame = 0;
   in_frame = last_frame == s.guest_frames ? in_frame + 1 : 1;
