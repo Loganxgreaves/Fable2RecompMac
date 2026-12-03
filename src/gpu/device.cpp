@@ -8,11 +8,14 @@
 #include "gpu/pipeline/pipeline_cache.h"
 #include "gpu/pipeline/pipeline_disk_cache.h"
 #include "gpu/pipeline/pso_precache.h"
+#include "platform/process.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include <format>
 #include <mutex>
@@ -1271,6 +1274,19 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     EOT_ERROR("Video::CreateHostDevice: null window");
     return false;
   }
+#if defined(__APPLE__)
+  // Metal has no pipeline cache an app can write by hand, so plume keeps one in an
+  // MTLBinaryArchive (plume patch 0010) when PLUME_METAL_ARCHIVE names a file. Point it at the
+  // same cache directory the Vulkan pipeline cache uses unless the user set it explicitly:
+  // measured 552/592 ms -> 100/96.75 ms on the worst frame of a cold first interval.
+  if (std::getenv("PLUME_METAL_ARCHIVE") == nullptr) {
+    std::error_code ec;
+    const std::filesystem::path cache_dir = eot::platform::DataDir() / "cache";
+    std::filesystem::create_directories(cache_dir, ec);
+    const std::string archive_path = (cache_dir / "metal_pipelines.metalarchive").string();
+    ::setenv("PLUME_METAL_ARCHIVE", archive_path.c_str(), 0);
+  }
+#endif
   auto &s = state();
   std::lock_guard lock(s.mutex);
   if (s.ready)
