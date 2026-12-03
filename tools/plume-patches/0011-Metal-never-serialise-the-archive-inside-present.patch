@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Logan Greaves <loganxgreaves@users.noreply.github.com>
+Date: Wed, 3 Dec 2026 21:20:00 +0000
+Subject: [PATCH] Metal: never serialise the archive inside present
+
+The archive was written every ~600 presents from MetalSwapChain::present, to survive a hard exit. That
+serialisation is unbounded - it grows with the archive and was measured at 40+ seconds once the cache was
+full - and because it runs on the render thread inside a present, the game thread waits on that frame for
+its whole duration. The result is a freeze that looks exactly like a deadlock, in whichever scene the
+counter happens to land: two of them in one tutorial session, 5 s and 40 s+, with
+`[upload-ring] the GPU finished only N of M frames after 2 s` and `Fable 2 stuck frame (Ns)` in the log.
+
+It is written from MetalDevice::release() and nowhere else now. Warm start does not need this save: the
+device pipeline cache is already flushed after a present when the queue is idle, and the archive is a
+cold-start accelerator.
+
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -988,7 +988,6 @@
+     namespace {
+     MTL::BinaryArchive *g_binary_archive = nullptr;
+     bool g_binary_archive_tried = false;
+-    uint32_t archive_save_counter = 0;
+ 
+     MTL::BinaryArchive *EnsureBinaryArchive(MTL::Device *device) {
+         if (g_binary_archive_tried)
+@@ -2190,18 +2189,15 @@
+     }
+ 
+     bool MetalSwapChain::present(const uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, const uint32_t waitSemaphoreCount) {
+-        // The game can end hard, so the archive is written while it runs (every ~600 presents),
+-        // not only from MetalDevice::release().
+-        if (g_binary_archive != nullptr && ++archive_save_counter >= 600) {
+-            archive_save_counter = 0;
+-            const char *archive_path = std::getenv("PLUME_METAL_ARCHIVE");
+-            if (archive_path != nullptr && *archive_path != '\0') {
+-                NS::Error *save_error = nullptr;
+-                NS::String *save_path = NS::String::string(archive_path, NS::UTF8StringEncoding);
+-                if (g_binary_archive->serializeToURL(NS::URL::fileURLWithPath(save_path), &save_error))
+-                    fprintf(stderr, "[metalarchive] saved %s\n", archive_path);
+-            }
+-        }
++        // The archive is written from MetalDevice::release() and nowhere else.
++        //
++        // It used to be serialized here, inside present, every ~600 presents, to survive a hard exit.
++        // That save is unbounded: as the archive grows it reached 40+ seconds, and because it ran on the
++        // render thread inside a present, the game thread waited on that frame for the whole duration -
++        // a freeze indistinguishable from a deadlock, in whatever scene the counter happened to land.
++        // Warm-start is served by the device pipeline cache (plume_metal pipeline cache, saved after a
++        // present when the queue is idle); the archive is a cold-start accelerator and does not need to
++        // be refreshed mid-session.
+         assert(layer != nullptr && "Cannot present without a valid layer.");
+ 
+         MetalAutoreleasePool releasePool;
