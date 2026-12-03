@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <format>
@@ -756,6 +757,16 @@ void LogPerfLocked(VideoState &s) {
     }
     // Diag frames trace every render pass (begin size, and where it ended).
     plume::g_passTraceFn = [](bool begin, uint32_t w, uint32_t h, uint32_t attachments, const void *caller) {
+      // fable2_diag_pass_draws: one line per pass with the draws it holds. A pass with no
+      // draws at a large size is a copy/clear, which is where the resolve bill hides.
+      if (REXCVAR_QUERY(bool, fable2_diag_pass_draws)) {
+        if (begin) {
+          ResetPassDrawCounter();
+        } else {
+          const u64 draws = TakePassDrawCounter();
+          EOT_INFO("[passdraws] {}x{} att {} draws {}", w, h, attachments, draws);
+        }
+      }
       const i32 diag = Settings::DiagFrame();
       if (diag <= 0 || state().guest_frames + 1 != static_cast<u64>(diag)) {
         // fable2_diag_pass_gpu: a timestamp at every pass begin of the timed
@@ -1002,7 +1013,10 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       front = nullptr;
   }
   PreloadAnnouncedTextures(s, PsoCacheInLoadingScreen() ? 8.0 : 1.0);
-  plume::g_passTrace.store(plume::g_passTraceFn && (Settings::DiagFrame() > 0 || REXCVAR_GET(fable2_diag_pass_gpu)),
+  plume::g_passTrace.store(plume::g_passTraceFn &&
+                                 (Settings::DiagFrame() > 0 ||
+                                  REXCVAR_GET(fable2_diag_pass_gpu) ||
+                                  REXCVAR_QUERY(bool, fable2_diag_pass_draws)),
                            std::memory_order_relaxed);
   plume::g_lazyClears.store(REXCVAR_GET(fable2_lazy_clears), std::memory_order_relaxed);
   s.swap_chain->setVsyncEnabled(Settings::Vsync());

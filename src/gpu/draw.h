@@ -22,6 +22,10 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk);
 /// cheapest way to attribute a frame to subsystems (terrain, water, characters,
 /// shadows) — the GPU categories are surface-oriented and cannot answer that.
 void DumpShaderHistogramAndReset();
+
+/// Diagnostic (fable2_diag_pass_draws): draws recorded since the last render pass began.
+void ResetPassDrawCounter();
+u64 TakePassDrawCounter();
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk);
 
 // Xbox 360 Z-pass emulation (render thread): the trigger draw samples a depth

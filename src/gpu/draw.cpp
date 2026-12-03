@@ -68,6 +68,9 @@ REXCVAR_DEFINE_BOOL(fable2_debug_depth_always, false, "Fable2", "Debug: depth te
 REXCVAR_DEFINE_BOOL(fable2_debug_cull_none, false, "Fable2", "Debug: no face culling");
 REXCVAR_DEFINE_BOOL(fable2_pop_counter, false, "Fable2", "Diagnostic: count objects that vanish for 1-3 frames ([pops]; the smoke test turns it on)");
 REXCVAR_DEFINE_BOOL(fable2_pull_preswap, false, "Fable2", "Native renderer: vertex-pulled 8-in-32 data is byte-swapped on the CPU while copied (the shader skips it)");
+REXCVAR_DEFINE_BOOL(fable2_diag_pass_draws, false, "Fable2",
+                    "Diagnostic: log every render pass with its size and how many draws it holds "
+                    "(distinguishes a pass that draws from one that only copies or clears)");
 REXCVAR_DEFINE_BOOL(fable2_shader_histogram, false, "Fable2",
                     "Diagnostic: log the busiest pixel/vertex shaders per interval (subsystem "
                     "attribution)");
@@ -219,6 +222,11 @@ REXCVAR_DEFINE_BOOL(fable2_skip_point_lists, true, "Fable2",
                     "Native renderer: skip point-list draws (point sprites not supported yet)");
 
 namespace eot::gpu {
+namespace {
+// Draws since the last render pass began; see fable2_diag_pass_draws.
+std::atomic<u64> g_draws_since_pass{0};
+}  // namespace
+
 namespace {
 // Draws since the last DumpShaderHistogramAndReset(), keyed by shader hash. A mutex guards
 // it: the render thread and the game's rendering thread both capture draws.
@@ -5003,9 +5011,14 @@ void ExecuteDraw(u32 device_va, u32 prim, GeometryPlan &geom,
 
 }
 
+void ResetPassDrawCounter() { g_draws_since_pass.store(0, std::memory_order_relaxed); }
+
+u64 TakePassDrawCounter() { return g_draws_since_pass.exchange(0, std::memory_order_relaxed); }
+
 void ReplayDrawLocked(VideoState &s, const DrawPacket &pk) {
   if (!s.ready)
     return;
+  g_draws_since_pass.fetch_add(1, std::memory_order_relaxed);
   // Subsystem attribution: one count per draw, keyed by the shaders it uses.
   if (REXCVAR_GET(fable2_shader_histogram)) {
     std::lock_guard lock(g_shader_hist_mutex);
