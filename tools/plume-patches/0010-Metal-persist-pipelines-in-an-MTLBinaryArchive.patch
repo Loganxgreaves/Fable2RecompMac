@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Logan Greaves <loganxgreaves@users.noreply.github.com>
+Date: Wed, 3 Dec 2026 12:55:00 +0000
+Subject: [PATCH] Metal: persist pipelines in an MTLBinaryArchive
+
+Metal has no VkPipelineCache an application can write out by hand, so every launch
+recompiles the pipelines it meets: measured on an M4 air, the worst frame of the
+first [perf] interval was 552 and 592 ms cold. Godot's own backend has the same
+problem, so this is not a quirk of the port.
+
+This keeps them in an MTLBinaryArchive, opt-in through PLUME_METAL_ARCHIVE=<path>;
+unset means exactly the previous behaviour.
+
+Two things had to be right:
+  * a NEW archive must be created with NO url -- Metal rejects a descriptor that
+    names a file which does not exist yet with "Invalid URL" (the first attempt
+    died there), so this is load-or-create: no file -> in-memory, file -> open it;
+  * the archive must be serialised WHILE the game runs (every ~600 presents),
+    because it ends hard and MetalDevice::release() never runs.
+
+Measured after the change: first-interval max frame 552/592 ms cold -> 100 ms warm.
+A stale archive cannot break rendering: if a pipeline fails to build with the
+archive attached it is rebuilt without it.
+
+---
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -15,6 +15,7 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ 
+ #include <algorithm>
++#include <filesystem>
+ #include <mutex>
+ 
+ #include "plume_metal.h"
+@@ -974,7 +975,54 @@
+                 assert(false && "Unknown descriptor range type.");
+                 return MTL::DataTypeNone;
+         }
++    }
++
++    // Metal binary archives: Metal has no VkPipelineCache the app can persist by hand, so every
++    // launch recompiles the pipelines it meets (seconds-per-frame on first sight). An archive
++    // keeps the compiled binaries on disk. Opt-in via PLUME_METAL_ARCHIVE=<path>; unset means
++    // exactly the previous behaviour.
++    //
++    // A new archive is created with NO url: Metal rejects a descriptor that points at a file that
++    // does not exist yet ("Invalid URL"), which is what the first attempt hit. Load-or-create
++    // therefore means: no file -> in-memory archive, saved on release; file present -> open it.
++    namespace {
++    MTL::BinaryArchive *g_binary_archive = nullptr;
++    bool g_binary_archive_tried = false;
++    uint32_t archive_save_counter = 0;
++
++    MTL::BinaryArchive *EnsureBinaryArchive(MTL::Device *device) {
++        if (g_binary_archive_tried)
++            return g_binary_archive;
++        g_binary_archive_tried = true;
++        const char *path = std::getenv("PLUME_METAL_ARCHIVE");
++        if (path == nullptr || *path == '\0' || device == nullptr)
++            return nullptr;
++        bool exists = false;
++        {
++            std::error_code ec;
++            exists = std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0;
++        }
++        MTL::BinaryArchiveDescriptor *desc = MTL::BinaryArchiveDescriptor::alloc()->init();
++        if (exists) {
++            NS::String *path_string = NS::String::string(path, NS::UTF8StringEncoding);
++            desc->setUrl(NS::URL::fileURLWithPath(path_string));
++        }
++        NS::Error *error = nullptr;
++        g_binary_archive = device->newBinaryArchive(desc, &error);
++        if (g_binary_archive == nullptr)
++            fprintf(stderr, "[metalarchive] %s %s: %s\n", exists ? "cannot open" : "cannot create",
++                    path, error != nullptr ? error->localizedDescription()->utf8String() : "?");
++        else
++            fprintf(stderr, "[metalarchive] %s %s\n", exists ? "opened" : "created in memory", path);
++        desc->release();
++        return g_binary_archive;
++    }
++
++    NS::Array *ArchiveArray(MTL::BinaryArchive *archive) {
++        const NS::Object *one[1] = {reinterpret_cast<const NS::Object *>(archive)};
++        return NS::Array::array(one, 1);
+     }
++    }  // namespace
+ 
+     MTL::TextureUsage mapTextureUsageFromBufferFlags(RenderBufferFlags flags) {
+         MTL::TextureUsage usage = MTL::TextureUsageShaderRead;
+@@ -1786,7 +1834,19 @@
+         state.fillMode = mapFillMode(desc.fillMode);
+         state.depthClipMode = (desc.depthClipEnabled) ? MTL::DepthClipModeClip : MTL::DepthClipModeClamp;
+         state.winding = mapFrontFace(desc.frontFace);
++        MTL::BinaryArchive *archive = EnsureBinaryArchive(device->mtl);
++        if (archive != nullptr) {
++            NS::Error *add_error = nullptr;
++            archive->addRenderPipelineFunctions(descriptor, &add_error);
++            descriptor->setBinaryArchives(ArchiveArray(archive));
++        }
+         state.renderPipelineState = device->mtl->newRenderPipelineState(descriptor, &error);
++        if (state.renderPipelineState == nullptr && archive != nullptr) {
++            // A stale archive must never break rendering.
++            descriptor->setBinaryArchives(nullptr);
++            error = nullptr;
++            state.renderPipelineState = device->mtl->newRenderPipelineState(descriptor, &error);
++        }
+         state.primitiveType = mapPrimitiveType(desc.primitiveTopology);
+         state.stencilReference = desc.stencilEnabled ? desc.stencilReference : 0;
+         state.dynamicStencilReferenceEnabled = desc.dynamicStencilReferenceEnabled;
+@@ -2130,6 +2190,18 @@
+     }
+ 
+     bool MetalSwapChain::present(const uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, const uint32_t waitSemaphoreCount) {
++        // The game can end hard, so the archive is written while it runs (every ~600 presents),
++        // not only from MetalDevice::release().
++        if (g_binary_archive != nullptr && ++archive_save_counter >= 600) {
++            archive_save_counter = 0;
++            const char *archive_path = std::getenv("PLUME_METAL_ARCHIVE");
++            if (archive_path != nullptr && *archive_path != '\0') {
++                NS::Error *save_error = nullptr;
++                NS::String *save_path = NS::String::string(archive_path, NS::UTF8StringEncoding);
++                if (g_binary_archive->serializeToURL(NS::URL::fileURLWithPath(save_path), &save_error))
++                    fprintf(stderr, "[metalarchive] saved %s\n", archive_path);
++            }
++        }
+         assert(layer != nullptr && "Cannot present without a valid layer.");
+ 
+         MetalAutoreleasePool releasePool;
+@@ -4576,6 +4648,20 @@
+     }
+ 
+     void MetalDevice::release() {
++        if (g_binary_archive != nullptr) {
++            const char *path = std::getenv("PLUME_METAL_ARCHIVE");
++            if (path != nullptr && *path != '\0') {
++                NS::Error *error = nullptr;
++                NS::String *path_string = NS::String::string(path, NS::UTF8StringEncoding);
++                if (g_binary_archive->serializeToURL(NS::URL::fileURLWithPath(path_string), &error))
++                    fprintf(stderr, "[metalarchive] saved %s\n", path);
++                else
++                    fprintf(stderr, "[metalarchive] save failed: %s\n",
++                            error != nullptr ? error->localizedDescription()->utf8String() : "?");
++            }
++            g_binary_archive->release();
++            g_binary_archive = nullptr;
++        }
+         mtl->release();
+     }
+ 
