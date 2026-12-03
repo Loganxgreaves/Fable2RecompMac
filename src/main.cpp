@@ -30,10 +30,10 @@
 #include <fmt/format.h>
 
 REXCVAR_DEFINE_BOOL(fable2_title_fps, true, "Fable2", "Show the frame rate in the window title");
-REXCVAR_DEFINE_BOOL(fable2_pso_precompile, false, "Fable2",
-                    "Native renderer: build the recorded pipelines and wait for the queue to drain at "
-                    "boot instead of racing the first frames that need them (measured: 323 pipelines, "
-                    "0.6 s)");
+REXCVAR_DEFINE_BOOL(fable2_pso_precompile, true, "Fable2",
+                    "Native renderer: drain the recorded pipelines on a background thread once the "
+                    "device has drawn real frames (323 pipelines, instant when already cached). At boot "
+                    "this produced pipelines that live draws then froze on, so it never runs at boot");
 REXCVAR_DEFINE_BOOL(fable2_pso_precompile_exit, false, "Fable2",
                     "With fable2_pso_precompile, exit once the queue has drained: warms the cache "
                     "without playing");
