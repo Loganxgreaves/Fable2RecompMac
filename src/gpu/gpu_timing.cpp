@@ -365,12 +365,18 @@ void GpuTimingCollect(VideoState &s, u32 slot) {
     st.tags.clear();
   } else if (st.diag && REXCVAR_GET(fable2_diag_pass_gpu) && !DiagFrameNow(s)) {
     static std::map<std::string, std::pair<f64, u32>> sums;
+    // Per category as well as per pass: a category answers "is this the depth-twin derivation or the
+    // scene?" in one line, where the pass list only ever says a size.
+    static std::map<u32, f64> cats;
     static u32 frames = 0;
     for (size_t i = 1; i < n && i < st.tags.size(); ++i)
-      if (!st.tags[i].empty() && r[i] > r[i - 1]) {
-        auto &e = sums[st.tags[i]];
-        e.first += (r[i] - r[i - 1]) * 1e-3;
-        e.second++;
+      if (r[i] > r[i - 1]) {
+        cats[st.journal[i]] += (r[i] - r[i - 1]) * 1e-3;
+        if (!st.tags[i].empty()) {
+          auto &e = sums[st.tags[i]];
+          e.first += (r[i] - r[i - 1]) * 1e-3;
+          e.second++;
+        }
       }
     if (++frames >= 240) {
       std::vector<std::pair<f64, std::string>> order;
@@ -383,7 +389,14 @@ void GpuTimingCollect(VideoState &s, u32 slot) {
       EOT_INFO("[pass-gpu] {} timed frames: {:.2f} ms of passes a frame", frames, total * 1e-3);
       for (size_t i = 0; i < order.size() && i < 30; ++i)
         EOT_INFO("[pass-gpu]   {:7.1f} us  {}", order[i].first, order[i].second);
+      std::vector<std::pair<f64, u32>> cat_order;
+      for (const auto &[cat, ms] : cats)
+        cat_order.emplace_back(ms / frames, cat);
+      std::sort(cat_order.begin(), cat_order.end(), std::greater<>());
+      for (size_t i = 0; i < cat_order.size() && i < 10; ++i)
+        EOT_INFO("[pass-gpu]   {:7.1f} us  [category] {}", cat_order[i].first, GpuCategoryName(cat_order[i].second));
       sums.clear();
+      cats.clear();
       frames = 0;
     }
     st.diag = false;

@@ -2,6 +2,9 @@
 // Copyright Rien Gupta <rgupta9@scu.edu>
 // BSD 3-Clause
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -767,18 +770,25 @@ void LogPerfLocked(VideoState &s) {
     }
     // Diag frames trace every render pass (begin size, and where it ended).
     plume::g_passTraceFn = [](bool begin, uint32_t w, uint32_t h, uint32_t attachments, const void *caller) {
+      // The attachment count is only valid at begin (it reads 0 at end), so a pass could not be matched
+      // to its timing tag, which is recorded at begin. Keep the begin values.
+      static u32 began_w = 0, began_h = 0, began_att = 0;
       // fable2_diag_pass_draws: one line per pass with the draws it holds. A pass with no
       // draws at a large size is a copy/clear, which is where the resolve bill hides.
       if (REXCVAR_QUERY(bool, fable2_diag_pass_draws)) {
         if (begin) {
           ResetPassDrawCounter();
+          began_w = w;
+          began_h = h;
+          began_att = attachments;
         } else {
           const u64 draws = TakePassDrawCounter();
           const auto hashes = TakePassDrawHashes();
           std::string hash_list;
           for (const auto &[ps_hash, vs_hash] : hashes)
             hash_list += std::format(" ps{:016x}vs{:016x}", ps_hash, vs_hash);
-          EOT_INFO("[passdraws] {}x{} att {} draws {}{}", w, h, attachments, draws, hash_list);
+          EOT_INFO("[passdraws] {}x{} att {} draws {}{}", began_w ? began_w : w, began_h ? began_h : h,
+                   began_att ? began_att : attachments, draws, hash_list);
 #if defined(__APPLE__)
           // Name the caller of a big zero-draw pass: that is what a copy/clear is, and the
           // stack is the only thing that says which of them emitted it. Throttled, because
@@ -791,6 +801,13 @@ void LogPerfLocked(VideoState &s) {
             // Raw addresses: dladdr only names exported symbols, and the interesting
             // callers are internal. Resolve offline with
             //   atos -o out/build/metal3/Fable2 -arch arm64 <addr> ...
+            // The slide once, because without it these addresses cannot be symbolicated: atos needs
+            // -l (slide + vmaddr) and the consistent-slide search finds guest thunks instead.
+            static bool slid = false;
+            if (!slid) {
+              slid = true;
+              EOT_INFO("[passcaller] slide {:#x}", static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(0)));
+            }
             for (int i = 1; i < count; ++i)
               EOT_INFO("[passcaller] {:#x}", reinterpret_cast<uintptr_t>(frames[i]));
           }
@@ -813,6 +830,20 @@ void LogPerfLocked(VideoState &s) {
           // nothing about which of the three same-sized passes that is.
           GpuTimingDiagMark(state(), state().command_list,
                             std::format("{}x{} att {} #{}", w, h, attachments, ordinal), true);
+          // The profile says pass #23 at 1120x768 with two attachments costs half the GPU. Capture the
+          // stack for that pass and only that pass: the general rule below fills its cap with barrier
+          // splits from the first frames and never reaches the expensive one.
+          if (ordinal == 23 && w == 1120 && h == 768) {
+            static int cap = 0;
+            if (cap < 3) {
+              ++cap;
+              void *frames[32] = {};
+              const int count = ::backtrace(frames, 32);
+              EOT_INFO("[culprit] slide {:#x}", static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(0)));
+              for (int i = 1; i < count; ++i)
+                EOT_INFO("[culprit] {:#x}", reinterpret_cast<uintptr_t>(frames[i]));
+            }
+          }
           ++ordinal;
         }
         return;
