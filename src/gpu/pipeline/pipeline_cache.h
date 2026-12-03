@@ -71,6 +71,12 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
                                            u16 template_index = 0xFFFF);
 
 void PsoCachePrecache();
+// Build every recorded pipeline and wait for the queue to drain, then flush the caches.
+// This is the "precompile before you play" pass: the boot precache builds concurrently, so a
+// pipeline can still be requested by a frame before the worker reaches it, and that frame stalls for
+// one to forty milliseconds. Draining first removes the race. Returns the number still pending when
+// it gave up (0 = everything built).
+u32 PsoCachePrecompileAll(u32 timeout_ms);
 
 void PsoCacheFlushIfDirty(bool force);
 void PipelineCacheCounts(u32 *alive, u32 *used);

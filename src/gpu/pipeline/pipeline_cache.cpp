@@ -561,6 +561,43 @@ void PsoCachePrecache() {
            CompiledInTemplates().size(), PsoDir(), PsoSessionTag());
 }
 
+u32 PsoCachePrecompileAll(u32 timeout_ms) {
+  const auto start = std::chrono::steady_clock::now();
+  u32 last_second = ~0u;
+  u32 pending = 0;
+  for (;;) {
+    const PsoPrecacheStats ps = PsoPrecacheGetStats();
+    pending = ps.recordedPending + ps.priorityPending + ps.backgroundPending;
+    const u32 ms = static_cast<u32>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+            .count());
+    if (pending == 0)
+      break;
+    if (ms >= timeout_ms) {
+      EOT_WARN("[pso] precompile: giving up after {:.1f} s with {} pipeline(s) still building",
+               ms / 1000.0, pending);
+      break;
+    }
+    if (const u32 second = ms / 1000; second != last_second) {
+      last_second = second;
+      EOT_INFO("[pso] precompile: {} s, queued {} built {} existing {} skipped {} failed {}, {} pending",
+               second, ps.queued, ps.built, ps.existing, ps.skipped, ps.failed, pending);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  const PsoPrecacheStats ps = PsoPrecacheGetStats();
+  const u32 ms = static_cast<u32>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+          .count());
+  EOT_INFO("[pso] precompile done in {:.1f} s: {} queued, {} built, {} already cached, {} skipped "
+           "(shader or layout not available), {} failed",
+           ms / 1000.0, ps.queued, ps.built, ps.existing, ps.skipped, ps.failed);
+  // Flush both caches now rather than whenever a save happens to fall due: the point of this mode is
+  // that the *next* launch starts warm, and the process is about to exit.
+  PsoCacheFlushIfDirty(true);
+  return pending;
+}
+
 void PsoCacheSetLoadingScreen(bool on) {
   auto &l = loading();
   auto &s = state();
