@@ -68,6 +68,9 @@ REXCVAR_DEFINE_BOOL(fable2_debug_depth_always, false, "Fable2", "Debug: depth te
 REXCVAR_DEFINE_BOOL(fable2_debug_cull_none, false, "Fable2", "Debug: no face culling");
 REXCVAR_DEFINE_BOOL(fable2_pop_counter, false, "Fable2", "Diagnostic: count objects that vanish for 1-3 frames ([pops]; the smoke test turns it on)");
 REXCVAR_DEFINE_BOOL(fable2_pull_preswap, false, "Fable2", "Native renderer: vertex-pulled 8-in-32 data is byte-swapped on the CPU while copied (the shader skips it)");
+REXCVAR_DEFINE_BOOL(fable2_shader_histogram, false, "Fable2",
+                    "Diagnostic: log the busiest pixel/vertex shaders per interval (subsystem "
+                    "attribution)");
 REXCVAR_DEFINE_BOOL(fable2_diag_morph, false, "Fable2",
                     "Diagnostic: count rewrites of morph streams (hashes every such stream per draw)");
 REXCVAR_DEFINE_BOOL(fable2_pool_spare, true, "Fable2", "Native renderer: geometry cache pools make their next chunk ahead on a background thread");
@@ -216,6 +219,14 @@ REXCVAR_DEFINE_BOOL(fable2_skip_point_lists, true, "Fable2",
                     "Native renderer: skip point-list draws (point sprites not supported yet)");
 
 namespace eot::gpu {
+namespace {
+// Draws since the last DumpShaderHistogramAndReset(), keyed by shader hash. A mutex guards
+// it: the render thread and the game's rendering thread both capture draws.
+std::mutex g_shader_hist_mutex;
+std::unordered_map<u64, u64> g_ps_histogram;
+std::unordered_map<u64, u64> g_vs_histogram;
+}  // namespace
+
 std::atomic<u64> g_pop_events{0}, g_pop_draws{0};
 // Diagnostic (fable2_diag_bake): surfaces whose resolve fills mip 0 of a texture
 // whose next mips are resolved right after (the per-character texture bakes).
@@ -4995,6 +5006,12 @@ void ExecuteDraw(u32 device_va, u32 prim, GeometryPlan &geom,
 void ReplayDrawLocked(VideoState &s, const DrawPacket &pk) {
   if (!s.ready)
     return;
+  // Subsystem attribution: one count per draw, keyed by the shaders it uses.
+  if (REXCVAR_GET(fable2_shader_histogram)) {
+    std::lock_guard lock(g_shader_hist_mutex);
+    ++g_ps_histogram[pk.ps != nullptr ? pk.ps->hash : 0ull];
+    ++g_vs_histogram[pk.vs != nullptr ? pk.vs->hash : 0ull];
+  }
   PerfScope perf_scope(s.perf.draw_ms);
   BeginCommandList(s);
   if (!s.command_list_open)
@@ -5560,6 +5577,28 @@ bool DepthPrerunFeeds(const DrawPacket &trigger, const ResolvePacket &r) {
     if ((used & (1u << slot)) && RenderTargetKey(trigger.texHeaders[slot]) == key)
       return true;
   return false;
+}
+
+
+void DumpShaderHistogramAndReset() {
+  std::unordered_map<u64, u64> ps_map, vs_map;
+  {
+    std::lock_guard lock(g_shader_hist_mutex);
+    ps_map.swap(g_ps_histogram);
+    vs_map.swap(g_vs_histogram);
+  }
+  auto top = [](std::unordered_map<u64, u64> &counts, const char *stage) {
+    std::vector<std::pair<u64, u64>> rows(counts.begin(), counts.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto &a, const auto &b) { return a.second > b.second; });
+    if (rows.size() > 12)
+      rows.resize(12);
+    for (const auto &[hash, count] : rows)
+      EOT_INFO("[shaderhist] {} {:016x} {} draws", stage,
+               static_cast<unsigned long long>(hash), count);
+  };
+  top(ps_map, "ps");
+  top(vs_map, "vs");
 }
 
 }

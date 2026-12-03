@@ -16,6 +16,12 @@ struct VideoState;
 
 void ReplayDrawLocked(VideoState &s, const DrawPacket &pk);
 void ReplayClearLocked(VideoState &s, const ClearPacket &pk);
+
+/// Diagnostic (fable2_shader_histogram): prints the busiest pixel and vertex shaders
+/// since the last call, then clears the counts. Draw counts per shader hash are the
+/// cheapest way to attribute a frame to subsystems (terrain, water, characters,
+/// shadows) — the GPU categories are surface-oriented and cannot answer that.
+void DumpShaderHistogramAndReset();
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk);
 
 // Xbox 360 Z-pass emulation (render thread): the trigger draw samples a depth
