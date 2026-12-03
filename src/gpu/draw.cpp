@@ -5372,6 +5372,7 @@ void ClearGuestTargets(u32 device_va, u32 flags, u32 rect_va, u32 color_va, floa
 }
 
 void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
+  ++s.perf.clear_packets;
   if (!s.ready)
     return;
   BeginCommandList(s);

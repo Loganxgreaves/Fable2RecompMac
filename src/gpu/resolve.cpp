@@ -407,6 +407,7 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk);
 void RunPendingTextureDumpsLocked(VideoState &s);
 
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
+  ++s.perf.resolve_packets;
   if (s.ready && s.command_list_open)
     RunPendingTextureDumpsLocked(s);
   ReplayResolveImplLocked(s, pk);

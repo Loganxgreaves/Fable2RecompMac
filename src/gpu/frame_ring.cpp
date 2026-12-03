@@ -549,6 +549,7 @@ void TransitionLocked(VideoState &s, HostTexture &host, plume::RenderTextureLayo
 }
 
 void TransitionManyLocked(VideoState &s, const HostTextureTransition *transitions, u32 count) {
+  s.perf.transition_packets += count;
   if (!transitions || !count || !s.command_list_open)
     return;
   constexpr u32 kBatch = 8;
