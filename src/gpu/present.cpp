@@ -51,6 +51,10 @@
 #include "gpu_capture.h"
 
 #include <SDL3/SDL.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <cmath>
 #include <rex/cvar.h>
 
@@ -765,6 +769,22 @@ void LogPerfLocked(VideoState &s) {
         } else {
           const u64 draws = TakePassDrawCounter();
           EOT_INFO("[passdraws] {}x{} att {} draws {}", w, h, attachments, draws);
+#if defined(__APPLE__)
+          // Name the caller of a big zero-draw pass: that is what a copy/clear is, and the
+          // stack is the only thing that says which of them emitted it. Throttled, because
+          // there are ~70 passes a frame.
+          static int named = 0;
+          if (draws == 0 && static_cast<u64>(w) * h >= 800000ull && named < 24) {
+            ++named;
+            void *frames[12] = {};
+            const int count = ::backtrace(frames, 12);
+            // Raw addresses: dladdr only names exported symbols, and the interesting
+            // callers are internal. Resolve offline with
+            //   atos -o out/build/metal3/Fable2 -arch arm64 <addr> ...
+            for (int i = 1; i < count; ++i)
+              EOT_INFO("[passcaller] {:#x}", reinterpret_cast<uintptr_t>(frames[i]));
+          }
+#endif
         }
       }
       const i32 diag = Settings::DiagFrame();
