@@ -598,6 +598,22 @@ u32 PsoCachePrecompileAll(u32 timeout_ms) {
   return pending;
 }
 
+void PsoCachePrecompileAsync() {
+  // The same drain as PsoCachePrecompileAll, but started after the device has drawn real frames rather
+  // than at boot. Building at boot produced pipelines the running game later froze with, and boot is the
+  // one moment when nothing is known about the surfaces, samplers or stencil support that the real draws
+  // will use. Off the main thread, so a slow build never delays a frame.
+  static std::atomic<bool> started{false};
+  bool expected = false;
+  if (!started.compare_exchange_strong(expected, true))
+    return;
+  std::thread([] {
+    EOT_INFO("[pso] precompile: background drain started");
+    const u32 left = PsoCachePrecompileAll(60u * 1000u);
+    EOT_INFO("[pso] precompile: background drain finished, {} pipeline(s) still pending", left);
+  }).detach();
+}
+
 void PsoCacheSetLoadingScreen(bool on) {
   auto &l = loading();
   auto &s = state();

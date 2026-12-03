@@ -1320,6 +1320,11 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   {
     PerfScope house_scope(s.perf.present_house_ms);
     LogPerfLocked(s);
+    // Start the pipeline drain once the device has drawn a couple of hundred real frames: at boot the
+    // surfaces, samplers and stencil support the game will use are not established yet, and pipelines
+    // built then were later reused by live draws that froze.
+    if (REXCVAR_QUERY(bool, fable2_pso_precompile) && s.guest_frames == 240)
+      PsoCachePrecompileAsync();
     PsoCacheFlushIfDirty(false);
     DrainHostDebugMessages(s, "present");
     RenderDocFrameBoundary(s.guest_frames);

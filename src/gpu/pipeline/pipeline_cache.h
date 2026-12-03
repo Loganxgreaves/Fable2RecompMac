@@ -77,6 +77,9 @@ void PsoCachePrecache();
 // one to forty milliseconds. Draining first removes the race. Returns the number still pending when
 // it gave up (0 = everything built).
 u32 PsoCachePrecompileAll(u32 timeout_ms);
+// Drain in the background, kicked off once the device has drawn real frames. Safe to call every frame:
+// only the first call starts anything.
+void PsoCachePrecompileAsync();
 
 void PsoCacheFlushIfDirty(bool force);
 void PipelineCacheCounts(u32 *alive, u32 *used);

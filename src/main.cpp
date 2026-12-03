@@ -30,7 +30,7 @@
 #include <fmt/format.h>
 
 REXCVAR_DEFINE_BOOL(fable2_title_fps, true, "Fable2", "Show the frame rate in the window title");
-REXCVAR_DEFINE_BOOL(fable2_pso_precompile, true, "Fable2",
+REXCVAR_DEFINE_BOOL(fable2_pso_precompile, false, "Fable2",
                     "Native renderer: build the recorded pipelines and wait for the queue to drain at "
                     "boot instead of racing the first frames that need them (measured: 323 pipelines, "
                     "0.6 s)");
@@ -177,16 +177,11 @@ class Fable2App : public rex::ReXApp {
     // it (10-30 ms each: the drops while panning, 0.8 s at a level's first frame).
     if (REXCVAR_GET(fable2_pso_precache))
       eot::gpu::PsoCachePrecache();
-    if (REXCVAR_GET(fable2_pso_precompile)) {
-      // Draining here, before the guest starts, is the difference between "the cache fills in while
-      // you play, and any pipeline a frame asks for early costs that frame" and "the cache is already
-      // full". The drain is bounded so a missing package cannot hang the launch.
-      // Bounded differently by intent: a boot drain must never cost a launch, so it gives up after
-      // 20 s and lets the workers keep going in the background exactly as before. The explicit warm
-      // mode may take as long as it needs, because there is nothing to wait for but itself.
-      const bool exit_after = REXCVAR_GET(fable2_pso_precompile_exit);
-      const u32 left = eot::gpu::PsoCachePrecompileAll(exit_after ? 30u * 60u * 1000u : 20u * 1000u);
-      if (exit_after && left == 0) {
+    if (REXCVAR_GET(fable2_pso_precompile) && REXCVAR_GET(fable2_pso_precompile_exit)) {
+      // The offline warm mode: block, drain, save, quit. There is nothing to keep responsive, and boot is
+      // over anyway.
+      const u32 left = eot::gpu::PsoCachePrecompileAll(30u * 60u * 1000u);
+      if (left == 0) {
         EOT_INFO("[pso] precompile complete; exiting so the next launch starts warm");
         app_context().QuitFromUIThread();
         return;
