@@ -1140,14 +1140,32 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     if (TakeMovieDrawnFlag())
       g_movie_presented_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
                                  std::memory_order_release);
-    const float aspect = std::clamp(ConfiguredAspectRatio(), 0.5f, 4.5f);
-    fit_h = out_w / aspect;
-    if (fit_h > out_h) {
+    const float aspect = ConfiguredAspectRatio();
+    if (aspect > 0.0f) {
+      const float clamped = std::clamp(aspect, 0.5f, 4.5f);
+      fit_h = out_w / clamped;
+      if (fit_h > out_h) {
+        fit_h = out_h;
+        fit_w = out_h * clamped;
+      }
+    } else {
+      // "auto": fill the display. A 16:9 frame inside a 16:10 panel leaves ~110 px bars top and
+      // bottom, which is what the bars were: this branch is the one that removes them.
+      fit_w = out_w;
       fit_h = out_h;
-      fit_w = out_h * aspect;
     }
     fit_x = (out_w - fit_w) * 0.5f;
     fit_y = (out_h - fit_h) * 0.5f;
+    {
+      static bool told = false;
+      if (!told) {
+        told = true;
+        EOT_INFO("[present] display {}x{} aspect {:.3f}: frame {}x{} at ({:.0f},{:.0f}), bars {}x{}",
+                 static_cast<u32>(out_w), static_cast<u32>(out_h), aspect > 0.0f ? aspect : out_w / out_h,
+                 static_cast<u32>(fit_w), static_cast<u32>(fit_h), fit_x, fit_y,
+                 static_cast<u32>(out_w - fit_w), static_cast<u32>(out_h - fit_h));
+      }
+    }
   }
 
   cmd->setFramebuffer(s.swap_framebuffers[image].get());

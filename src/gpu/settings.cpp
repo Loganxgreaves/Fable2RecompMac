@@ -47,7 +47,8 @@ REXCVAR_DEFINE_STRING(eot_fullscreen_mode, "borderless", "EdgeOfTime/Video", "Bo
 REXCVAR_DEFINE_INT32(eot_pip_scale, 50, "EdgeOfTime/Video", "Picture-in-picture resolution")
     .range(25, 100)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_STRING(eot_aspect_ratio, "16:9", "EdgeOfTime/Video", "Fullscreen aspect ratio")
+REXCVAR_DEFINE_STRING(eot_aspect_ratio, "auto", "EdgeOfTime/Video",
+                     "Frame aspect: 'auto' fills the display (no bars), or W:H / a number to pin one")
     .allowed({"auto", "4:3", "16:9", "16:10", "21:9", "32:9"});
 // Fable 2: no cap by default. The cap paces the game's 3D Engine frame loop
 // (fable2_vblank.cpp): capping Present instead let the game queue frames for
