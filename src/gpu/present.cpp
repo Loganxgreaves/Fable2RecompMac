@@ -774,10 +774,10 @@ void LogPerfLocked(VideoState &s) {
           // stack is the only thing that says which of them emitted it. Throttled, because
           // there are ~70 passes a frame.
           static int named = 0;
-          if (draws == 0 && static_cast<u64>(w) * h >= 800000ull && named < 24) {
+          if (draws == 0 && static_cast<u64>(w) * h >= 800000ull && named < 400) {
             ++named;
-            void *frames[12] = {};
-            const int count = ::backtrace(frames, 12);
+            void *frames[32] = {};
+            const int count = ::backtrace(frames, 32);
             // Raw addresses: dladdr only names exported symbols, and the interesting
             // callers are internal. Resolve offline with
             //   atos -o out/build/metal3/Fable2 -arch arm64 <addr> ...
