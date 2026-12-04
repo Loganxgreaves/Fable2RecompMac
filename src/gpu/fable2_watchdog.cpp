@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "core/hooks.h"
+#include "gpu/render_thread.h"
 #include <rex/logging.h>
 #include <fmt/format.h>
 #include <string>
@@ -18,6 +19,10 @@ const char *kNames[kCount] = {"821C3858", "821C3C60", "821C3670", "821BDC80", "8
 std::atomic<uint64_t> g_calls[kCount];
 std::atomic<uint32_t> g_last_r3[kCount], g_last_r4[kCount], g_last_r5[kCount], g_last_lr[kCount];
 std::atomic<int64_t> g_frame_start_ns{0};
+// The last frame that completed. The freeze that matters most happens BETWEEN frames: the frame ends, the
+// next one never begins because the guest game thread is parked in a wait, so g_frame_start_ns is 0 and the
+// over-2-s check below never fires. Silence between frames is the signal.
+std::atomic<int64_t> g_frame_end_ns{0};
 std::atomic<bool> g_started{false};
 
 int64_t NowNs() {
@@ -32,6 +37,20 @@ void Watchdog() {
     uint64_t now[kCount];
     for (int i = 0; i < kCount; ++i) now[i] = g_calls[i].load(std::memory_order_relaxed);
     const int64_t start = g_frame_start_ns.load(std::memory_order_relaxed);
+    const int64_t end = g_frame_end_ns.load(std::memory_order_relaxed);
+    if (!start && end) {
+      const int64_t idle = NowNs() - end;
+      if (idle > 2'000'000'000LL) {
+        // Between frames and quiet: the guest has stopped asking for frames.
+        static std::string last_idle_report;
+        std::string report = eot::gpu::UploadRingReport();
+        if (report != last_idle_report) {
+          last_idle_report = report;
+          REXLOG_WARN("Fable 2 no frame for {} s (guest parked between frames): {}", idle / 1'000'000'000LL,
+                      report);
+        }
+      }
+    }
     if (start && NowNs() - start > 2'000'000'000LL) {
       std::string line;
       for (int i = 0; i < kCount; ++i)
@@ -39,6 +58,14 @@ void Watchdog() {
           line += fmt::format(" {}:{}(r3={:08X} r4={:08X} r5={:08X} lr={:08X})", kNames[i], now[i] - prev[i],
                               g_last_r3[i].load(), g_last_r4[i].load(), g_last_r5[i].load(), g_last_lr[i].load());
       REXLOG_WARN("Fable 2 stuck frame ({} s):{}", (NowNs() - start) / 1'000'000'000LL, line);
+      // The handshake numbers, so a permanent freeze says whether the guest, the render thread or the
+      // GPU stopped first. Lines are only written while a frame is over 2 s.
+      static std::string last_report;
+      std::string report = eot::gpu::UploadRingReport();
+      if (report != last_report) {
+        last_report = report;
+        REXLOG_WARN("Fable 2 stuck frame ring: {}", report);
+      }
     }
     for (int i = 0; i < kCount; ++i) prev[i] = now[i];
   }
@@ -49,7 +76,10 @@ void Fable2FrameBegin() {
   if (!g_started.exchange(true)) std::thread(Watchdog).detach();
   g_frame_start_ns.store(NowNs(), std::memory_order_relaxed);
 }
-void Fable2FrameEnd() { g_frame_start_ns.store(0, std::memory_order_relaxed); }
+void Fable2FrameEnd() {
+  g_frame_start_ns.store(0, std::memory_order_relaxed);
+  g_frame_end_ns.store(NowNs(), std::memory_order_relaxed);
+}
 
 REX_EXTERN(__imp__sub_821C3858);
 extern "C" REX_FUNC(sub_821C3858) {
