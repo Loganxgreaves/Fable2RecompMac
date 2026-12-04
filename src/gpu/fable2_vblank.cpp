@@ -119,7 +119,22 @@ void Dispatch(uint32_t source) {
 struct PendingCallback {
   uint32_t function, argument;
   uint64_t seq;
+  int64_t queued_ns = 0;   // when it was queued, so a stuck gate cannot hold it forever
 };
+
+// How long a callback may be held waiting for the render thread to reach its sequence. The gate below
+// exists so the guest is never told "your work completed" before it has. But if the guest is *waiting for
+// that acknowledgement* before submitting more work, the render thread has nothing to execute, the
+// sequence never advances, and the pair deadlock: the guest spins in its frame loop while the 3D engine
+// sleeps. That was the permanent freeze - frame ring healthy, GPU idle, game thread spinning in guest code.
+// Past this age the callback is delivered anyway: a guest that is told slightly early may re-read stale
+// data, whereas one never told at all stops the game forever.
+constexpr int64_t kCallbackHoldMaxNs = 250'000'000;
+
+int64_t NowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 std::mutex g_callback_mutex;
 std::deque<PendingCallback> g_pending_callbacks;
 std::atomic<uint64_t> g_callbacks_queued{0}, g_callbacks_delivered{0};
@@ -138,7 +153,15 @@ bool DeliverOneCallback() {
     }
     cb = g_pending_callbacks.front();
     if (eot::gpu::RenderThreadActive() && eot::gpu::RenderThreadExecuted() < cb.seq) {
-      return false;
+      const int64_t waited = NowNs() - cb.queued_ns;
+      if (cb.queued_ns != 0 && waited < kCallbackHoldMaxNs) {
+        return false;
+      }
+      static std::atomic<uint32_t> released{0};
+      if (released.fetch_add(1) < 8)
+        REXLOG_WARN("Fable 2 vblank: held callback released after {:.0f} ms without the render thread "
+                    "reaching sequence {} (executed {})",
+                    cb.queued_ns ? waited / 1e6 : 0.0, cb.seq, eot::gpu::RenderThreadExecuted());
     }
     g_pending_callbacks.pop_front();
   }
@@ -492,7 +515,7 @@ extern "C" REX_FUNC(sub_821F6050) {
   const uint64_t seq = eot::gpu::RenderThreadActive() ? eot::gpu::RenderThreadLastCommitted() : 0;
   std::lock_guard lock(g_callback_mutex);
   if (g_pending_callbacks.size() < 4096) {
-    g_pending_callbacks.push_back({function, argument, seq});
+    g_pending_callbacks.push_back({function, argument, seq, NowNs()});
     g_callbacks_queued.fetch_add(1, std::memory_order_relaxed);
   }
 }
