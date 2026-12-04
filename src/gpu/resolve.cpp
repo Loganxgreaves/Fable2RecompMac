@@ -442,14 +442,26 @@ void ResolveDiagRecord(VideoState &s, const ResolvePacket &pk) {
 }  // namespace
 
 void ResolveDiagDumpFrame(VideoState &s, u64 frame) {
+  // The GPU timings for a frame are only resolved a few frames later, so by the time a hitch is reported
+  // `s.guest_frames` has moved on and an exact match finds nothing (it logged "issued no resolves" for a
+  // frame that plainly had resolve cost). Dump the most recent entries, each labelled with the frame that
+  // issued it, and let the timings be matched by eye.
+  (void)frame;
   u32 shown = 0;
+  u64 newest = ~0ull;
   for (const auto &e : g_resolve_diag)
-    if (e.frame == frame && shown < 12) {
-      EOT_WARN("[hitch-resolves] {}", e.text);
-      ++shown;
-    }
+    if (e.frame != ~0ull && e.frame > newest)
+      newest = e.frame;
+  for (const auto &e : g_resolve_diag) {
+    if (e.frame == ~0ull || shown >= 14)
+      continue;
+    if (newest - e.frame > 40ull)
+      continue;
+    EOT_WARN("[hitch-resolves] f{} {}", e.frame, e.text);
+    ++shown;
+  }
   if (shown == 0)
-    EOT_WARN("[hitch-resolves] frame {} issued no resolves the ring still holds", frame);
+    EOT_WARN("[hitch-resolves] no resolves recorded recently");
 }
 
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
