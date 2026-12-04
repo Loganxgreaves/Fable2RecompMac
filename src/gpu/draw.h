@@ -30,6 +30,8 @@ void ResetPassDrawCounter();
 u64 TakePassDrawCounter();
 std::vector<std::pair<u64, u64>> TakePassDrawHashes();
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk);
+// Writes the resolves this frame issued to the log (used when the frame turns out slow).
+void ResolveDiagDumpFrame(VideoState &s, u64 frame);
 
 // Xbox 360 Z-pass emulation (render thread): the trigger draw samples a depth
 // texture this scene resolves only later; the render thread first replays the

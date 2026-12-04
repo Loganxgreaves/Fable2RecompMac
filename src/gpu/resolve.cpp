@@ -9,6 +9,7 @@
 #include <cstring>
 #include <format>
 #include <mutex>
+#include <array>
 #include <string>
 
 #include <rex/graphics/pipeline/texture/info.h>
@@ -406,7 +407,53 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk);
 
 void RunPendingTextureDumpsLocked(VideoState &s);
 
+// Per-frame record of the resolves a frame issued, so a frame that turns out to be slow can be explained
+// after the fact. GPU timings say "resolve 5918 ms" and nothing else; this says which resolves existed.
+namespace {
+struct ResolveDiagEntry {
+  u64 frame = ~0ull;
+  std::string text;
+};
+constexpr size_t kResolveDiagRing = 96;
+std::array<ResolveDiagEntry, kResolveDiagRing> g_resolve_diag;
+size_t g_resolve_diag_next = 0;
+
+void ResolveDiagRecord(VideoState &s, const ResolvePacket &pk) {
+  // Lookup only: never create a host image from a diagnostic.
+  GuestTexture *src = nullptr;
+  if (pk.srcVa)
+    src = GetGuestTexture(s, pk.srcVa, false);
+  GuestTexture *dest = nullptr;
+  if (pk.destVa)
+    dest = GetGuestTexture(s, pk.destVa, false);
+  const char *kind = pk.refresh ? "refresh" : pk.clearDestOnly ? "clear-dest" : "resolve";
+  const char *extra = pk.autoMipLevels > 1 ? " +mips" : pk.hasRect ? " rect" : "";
+  auto &e = g_resolve_diag[g_resolve_diag_next++ % kResolveDiagRing];
+  e.frame = s.guest_frames;
+  e.text = std::format("{} {} -> {}{} | src {:#x} {}x{} {} sample {} | dest {:#x} {}x{} {} sample {}",
+                       kind, pk.srcVa, pk.destVa, extra, pk.srcVa,
+                       src ? src->width : 0, src ? src->height : 0,
+                       src ? static_cast<u32>(src->format) : 0u,
+                       src ? src->host.sampleCount : 0u, pk.destVa,
+                       dest ? dest->width : 0, dest ? dest->height : 0,
+                       dest ? static_cast<u32>(dest->format) : 0u,
+                       dest ? dest->host.sampleCount : 0u);
+}
+}  // namespace
+
+void ResolveDiagDumpFrame(VideoState &s, u64 frame) {
+  u32 shown = 0;
+  for (const auto &e : g_resolve_diag)
+    if (e.frame == frame && shown < 12) {
+      EOT_WARN("[hitch-resolves] {}", e.text);
+      ++shown;
+    }
+  if (shown == 0)
+    EOT_WARN("[hitch-resolves] frame {} issued no resolves the ring still holds", frame);
+}
+
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
+  ResolveDiagRecord(s, pk);
   ++s.perf.resolve_packets;
   if (s.ready && s.command_list_open)
     RunPendingTextureDumpsLocked(s);

@@ -2,6 +2,7 @@
 // Copyright Rien Gupta <rgupta9@scu.edu>
 // BSD 3-Clause
 
+#include "gpu/draw.h"
 #include "gpu/gpu_timing.h"
 
 #include <algorithm>
@@ -316,6 +317,9 @@ void GpuTimingCollect(VideoState &s, u32 slot) {
         line += std::format(" {} {:.2f}", GpuCategoryName(order[i].second), order[i].first);
       EOT_WARN("[hitch-gpu] frame {} took {:.2f} ms on the GPU (average {:.2f}):{}{}", s.guest_frames,
                total, average, line, AdapterSensorsSummary());
+      // The categories say "resolve 5918 ms"; this says which resolves the frame issued.
+      if (cats.count(kGpuCatResolve) || cats.count(kGpuCatResolveCopy))
+        ResolveDiagDumpFrame(s, s.guest_frames);
       static u32 diag_armed = 0;
       static u64 diag_next = 0;
       const i32 from = Settings::DiagHitch();
