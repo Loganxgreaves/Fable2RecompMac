@@ -32,10 +32,32 @@ int64_t NowNs() {
 
 void Watchdog() {
   uint64_t prev[kCount] = {};
+  uint64_t last_captured = ~0ull;
+  int64_t captured_since = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
     uint64_t now[kCount];
     for (int i = 0; i < kCount; ++i) now[i] = g_calls[i].load(std::memory_order_relaxed);
+    // Primary signal: has the guest submitted a new frame? The frame hooks below only cover a frame that
+    // began, and the freeze that bites is a long frame or a parked thread that never reaches a hook.
+    const uint64_t captured = eot::gpu::UploadRingCapturedFrames();
+    if (captured != last_captured) {
+      last_captured = captured;
+      captured_since = NowNs();
+    } else if (captured_since && NowNs() - captured_since > 2'000'000'000LL) {
+      static std::string last_captured_report;
+      std::string report = eot::gpu::UploadRingReport();
+      if (report != last_captured_report) {
+        last_captured_report = report;
+        std::string spin;
+        for (int i = 0; i < kCount; ++i)
+          if (now[i] != prev[i])
+            spin += fmt::format(" {}:{}", kNames[i], now[i] - prev[i]);
+        REXLOG_WARN("Fable 2 no frames captured for {} s: {} | calls since last second:{}",
+                    (NowNs() - captured_since) / 1'000'000'000LL, report,
+                    spin.empty() ? " none" : spin);
+      }
+    }
     const int64_t start = g_frame_start_ns.load(std::memory_order_relaxed);
     const int64_t end = g_frame_end_ns.load(std::memory_order_relaxed);
     if (!start && end) {

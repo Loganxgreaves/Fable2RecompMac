@@ -40,6 +40,8 @@ void UploadRingSlotFinished(u32 command_slot);
 u32 UploadRingSlot();
 void UploadRingParkExcess(VideoState &s);  // render thread
 u64 UploadRingEpoch();
+std::string UploadRingReport();
+u64 UploadRingCapturedFrames();
 
 bool UploadAllocate(u64 size, u64 alignment, UploadAlloc *out);
 bool UploadBytes(const void *src, u64 size, u64 alignment, UploadAlloc *out);

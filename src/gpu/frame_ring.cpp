@@ -682,6 +682,24 @@ static u32 SlotOf(u64 frame) { return static_cast<u32>(frame % kRingSlots); }
 // Chunks over the usual 4 left by a slot reset, for the render thread to park.
 static std::vector<std::unique_ptr<plume::RenderBuffer>> g_ring_excess;
 
+// What the frame handshake looks like right now, for the stuck-frame watchdog. A permanent freeze means
+// something in this handshake stopped advancing, and the numbers say which side.
+// The frame the guest is capturing. It only advances when the guest submits a new frame, so it is the one
+// number that cannot lie about whether the guest is alive - unlike log growth or the renderer's output.
+u64 UploadRingCapturedFrames() { return g_capture_frame.load(std::memory_order_relaxed); }
+
+std::string UploadRingReport() {
+  const u64 capture = g_capture_frame.load(std::memory_order_relaxed);
+  u64 done = 0;
+  {
+    std::lock_guard lock(g_done_mutex);
+    done = g_gpu_done_frames;
+  }
+  return std::format("capture frame {} presented {} gpu-done {} behind {} slots {}",
+                     capture, g_frames_presented.load(std::memory_order_relaxed), done,
+                     capture > done ? capture - done : 0ull, kRingSlots);
+}
+
 void UploadRingFramePresented() { g_frames_presented.fetch_add(1, std::memory_order_acq_rel); }
 static void ResetRingSlotLocked(u32 slot);
 
