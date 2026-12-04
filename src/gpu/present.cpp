@@ -145,6 +145,10 @@ bool HandleResize(VideoState &s) {
   }
 #endif
 
+  // Moving the window between displays with different backing scales is the one thing reported to freeze
+  // the game every time, so this path says how long each step takes and what it was asked to do.
+  const auto resize_t0 = std::chrono::steady_clock::now();
+  const u32 before_w = s.swap_chain->getWidth(), before_h = s.swap_chain->getHeight();
   SubmitOpenListLocked(s);
   for (u32 i = 0; i < kNumFrames; ++i) {
     if (s.command_list_submitted[i]) {
@@ -153,10 +157,18 @@ bool HandleResize(VideoState &s) {
       s.command_list_submitted[i] = false;
     }
   }
+  const auto resize_t1 = std::chrono::steady_clock::now();
+  auto ms_since = [](auto since) {
+    return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - since).count();
+  };
+  EOT_WARN("[resize] requested={} needs={} swapchain {}x{} fences {:.2f} ms",
+           requested ? 1 : 0, s.swap_chain->needsResize() ? 1 : 0, before_w, before_h, ms_since(resize_t0));
 
 #if defined(EOT_METAL)
-  if (auto *mtl_queue = static_cast<plume::MetalCommandQueue *>(s.queue.get()))
+  if (auto *mtl_queue = static_cast<plume::MetalCommandQueue *>(s.queue.get())) {
     mtl_queue->waitIdle();
+    EOT_WARN("[resize] queue idle after {:.2f} ms", ms_since(resize_t1));
+  }
 #elif !defined(EOT_D3D12)
   auto *vk_queue = static_cast<plume::VulkanCommandQueue *>(s.queue.get());
   VkResult idle_result = VK_ERROR_DEVICE_LOST;
@@ -176,7 +188,10 @@ bool HandleResize(VideoState &s) {
 
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
-  if (!s.swap_chain->resize()) {
+  const bool resized = s.swap_chain->resize();
+  EOT_WARN("[resize] swap_chain->resize() -> {} {}x{} at {:.2f} ms", resized ? "ok" : "FAILED",
+           s.swap_chain->getWidth(), s.swap_chain->getHeight(), ms_since(resize_t1));
+  if (!resized) {
     const bool nonzero_size = s.swap_chain->getWidth() && s.swap_chain->getHeight();
     if (nonzero_size)
       ReportSwapChainFailure(s, "swap-chain resize");
@@ -1095,15 +1110,55 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   if (!s.command_list_open)
     return;
 
+  // macOS does not hand out a drawable while the window is not visible, and nextDrawable *blocks* rather
+  // than failing. That block happens here, on the guest's present path, so the whole game stops until the
+  // window comes back: sampled as GameThread parked in a wait with the frame counter frozen, and it resumes
+  // minutes later the moment focus returns. Skip the present instead - the guest gets its frame back and
+  // keeps running, and the next frame after the window returns is displayed normally.
+  {
+    int window_count = 0;
+    bool visible = true;
+    if (SDL_Window **windows = SDL_GetWindows(&window_count)) {
+      if (window_count > 0) {
+        const SDL_WindowFlags flags = SDL_GetWindowFlags(windows[0]);
+        visible = !(flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+      }
+      SDL_free(windows);
+    }
+    if (!visible) {
+      static bool told = false;
+      if (!told) {
+        told = true;
+        EOT_INFO("[present] window not visible: skipping present until it returns");
+      }
+      s.perf.acquire_ms += 0.0;   // keep the frame counted, do not touch the swap chain
+      UploadRingFramePresented();
+      FrameLimitWait(s);
+      return;
+    }
+  }
   const u32 cur = s.recording_slot();
   u32 image = 0;
   bool acquired = false;
   {
     PerfScope perf_scope(s.perf.acquire_ms);
+    // Each step is timed so that a freeze triggered by losing focus names the call that blocked. The
+    // stall being chased resumes when focus returns, so it must be inside this present path.
+    const auto t_wait0 = std::chrono::steady_clock::now();
     if (s.present_wait)
       s.swap_chain->wait();
+    const auto t_wait1 = std::chrono::steady_clock::now();
     acquired = s.swap_chain->acquireTexture(s.acquire_semaphores[cur].get(), &image) &&
                image < s.swap_framebuffers.size();
+    const auto t_acq = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<f64, std::milli>(b - a).count(); };
+    const f64 wait_ms = ms(t_wait0, t_wait1), acq_ms = ms(t_wait1, t_acq);
+    if (wait_ms > 200.0 || acq_ms > 200.0) {
+      static std::atomic<u32> told{0};
+      if (told.fetch_add(1) < 12)
+        EOT_WARN("[present] slow present: swap_chain->wait {:.1f} ms, acquireTexture {:.1f} ms "
+                 "(present_wait {})", wait_ms, acq_ms, s.present_wait ? 1 : 0);
+    }
   }
   if (!acquired) {
     u32 n;
