@@ -129,7 +129,17 @@ struct PendingCallback {
 // sleeps. That was the permanent freeze - frame ring healthy, GPU idle, game thread spinning in guest code.
 // Past this age the callback is delivered anyway: a guest that is told slightly early may re-read stale
 // data, whereas one never told at all stops the game forever.
-constexpr int64_t kCallbackHoldMaxNs = 250'000'000;
+// 0 = never release early (the original behaviour: correct, but a circular wait froze the game forever).
+// The release was added to break that deadlock and it does fire, but releasing "your work completed" before
+// it has lets the guest read textures that never finished uploading - observed as a world cycling between two
+// frames with missing textures. So it is opt-in, and the honest knock is that neither setting is right until
+// the circular wait is fixed properly.
+REXCVAR_DEFINE_INT32(fable2_callback_release_ms, 0, "Fable2",
+                     "Release a GPU callback held for the render thread after this many ms (0 = never)");
+int64_t CallbackHoldMaxNs() {
+  const i32 ms = REXCVAR_GET(fable2_callback_release_ms);
+  return ms > 0 ? static_cast<int64_t>(ms) * 1'000'000 : 0;
+}
 
 int64_t NowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -154,8 +164,12 @@ bool DeliverOneCallback() {
     cb = g_pending_callbacks.front();
     if (eot::gpu::RenderThreadActive() && eot::gpu::RenderThreadExecuted() < cb.seq) {
       const int64_t waited = NowNs() - cb.queued_ns;
-      if (cb.queued_ns != 0 && waited < kCallbackHoldMaxNs) {
+      const int64_t limit = CallbackHoldMaxNs();
+      if (limit > 0 && cb.queued_ns != 0 && waited < limit) {
         return false;
+      }
+      if (limit == 0) {
+        return false;   // original behaviour: hold, even forever
       }
       static std::atomic<uint32_t> released{0};
       if (released.fetch_add(1) < 8)
