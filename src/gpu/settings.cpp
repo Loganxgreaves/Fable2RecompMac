@@ -79,7 +79,7 @@ REXCVAR_DEFINE_INT32(eot_anisotropy, 16, "EdgeOfTime/Graphics", "Anisotropic fil
 // Drop a full-cover resolve whose destination has been provably unread for several resolves running. Fable 2
 // resolves a 1280x720 target every frame that is 100% dead and sampled zero times - a full-screen copy for
 // nobody. Off switch kept so a bad picture can be attributed in one restart.
-REXCVAR_DEFINE_BOOL(fable2_skip_dead_resolves, true, "Fable2",
+REXCVAR_DEFINE_BOOL(fable2_skip_dead_resolves, false, "Fable2",
                     "Drop full-cover resolves whose destination has gone unread");
 REXCVAR_DEFINE_INT32(fable2_skip_dead_streak, 3, "Fable2",
                      "Consecutive dead resolves before one is dropped");
