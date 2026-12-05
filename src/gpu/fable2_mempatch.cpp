@@ -231,46 +231,56 @@ void Fable2MemoryPatchStart() {
       }
       // NOT membase + address: the virtual heap is addressed through TranslateVirtual, and using the raw
       // membase silently read an unrelated region - which is why every earlier scan found nothing.
-      auto translate = [mem](u32 guest) {
-        return mem->TranslateVirtual<const u8 *>(guest);
-      };
       auto *base = mem->virtual_membase();
       const u32 needle = Swap32(search);
       const u32 replacement = Swap32(write);
       const i32 limit = REXCVAR_GET(fable2_patch_limit);
 
-      // Scan the guest's native heap arena: everything the game allocates with the guest CRT malloc lives
-      // there, it is guaranteed mapped, and it is 256 MB rather than the 512 MB of guest RAM with holes in
-      // it. A flat walk of guest RAM faulted 4.6 million times; the page-table walk found no regions at all.
-      u32 arena_base = 0, arena_end = 0;
-      if (!lh::NativeHeapArena(&arena_base, &arena_end)) {
-        EOT_WARN("[patch] native heap arena is not up yet");
-        continue;
-      }
+      // Scan EVERY committed, readable region, not just the CRT heap. The game's own data lives in the XEX
+      // image region (0x82000000+) and in heaps above 0x40000000, none of which the arena-only scan covered -
+      // which is why a purse that demonstrably existed was never found in it.
+      auto translate = [mem](u32 guest) { return mem->TranslateVirtual<const u8 *>(guest); };
       std::vector<u32> hits;
-      for (u32 addr = arena_base; addr + 4 <= arena_end; addr += 4) {
-        u32 value;
-        const u8 *host = translate(addr);
-        if (!host) continue;
-        std::memcpy(&value, host, 4);
-        if (value == needle) {
-          hits.push_back(addr);
-          if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
-            break;
+      u64 scanned = 0;
+      for (u32 addr = 0; addr < 0x90000000u;) {
+        auto *heap = mem->LookupHeap(addr);
+        rex::memory::HeapAllocationInfo info{};
+        if (!heap || !heap->QueryRegionInfo(addr, &info) || info.region_size == 0) {
+          addr += 0x10000u;
+          continue;
         }
+        const u32 span = info.region_size;
+        const bool readable = (info.state & 2) != 0 && (info.protect & 1) != 0;
+        if (readable) {
+          const u8 *host = translate(addr);
+          if (host) {
+            for (u32 off = 0; off + 4 <= span; off += 4) {
+              u32 value;
+              std::memcpy(&value, host + off, 4);
+              if (value == needle) {
+                hits.push_back(addr + off);
+                if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
+                  break;
+              }
+            }
+            scanned += span;
+          }
+        }
+        addr += span;
+        if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
+          break;
       }
-      const u64 scanned = arena_end - arena_base;
       EOT_INFO("[patch] {} match(es) for {} (0x{:08X}) in {} MB of committed guest RAM", hits.size(),
                search, static_cast<u32>(search), scanned / (1024 * 1024));
       size_t written = 0;
       for (u32 addr : hits) {
         u32 before;
-        const u8 *host = translate(addr);
+        u8 *host = mem->TranslateVirtual<u8 *>(addr);
         if (!host) continue;
         std::memcpy(&before, host, 4);
         if (before != needle)
           continue;
-        std::memcpy(const_cast<u8 *>(host), &replacement, 4);
+        std::memcpy(host, &replacement, 4);
         ++written;
         if (written <= 12)
           EOT_INFO("[patch]   guest {:#010x}: {} -> {}", addr, search, write);
