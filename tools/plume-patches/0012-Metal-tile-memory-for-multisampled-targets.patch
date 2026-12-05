@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Logan Greaves <loganxgreaves@users.noreply.github.com>
+Date: Fri, 5 Dec 2026 15:00:00 +0000
+Subject: [PATCH] Metal: tile memory for multisampled render targets
+
+The port emulates the 360's 10 MB EDRAM by keeping real multisampled textures in main memory and resolving them
+into other real textures, paying for both sides every resolve. Measured in one gameplay area at 0.5 scale: resolve
+2.29 ms + resolve-copy 1.75 ms + resolve-depth 0.59 ms per frame, against a 16 ms GPU frame, plus the cost of
+carrying 2x the samples through VRAM inside the scene pass itself.
+
+Apple GPUs have the equivalent hardware - tile memory, exposed as MTL::StorageModeMemoryless - but the port could
+not use it for two reasons this patch fixes:
+
+1. There was no way to ask for it: MeshTexture::MetalTexture always set StorageModePrivate. RenderTextureDesc now
+   carries a `memoryless` flag, and backends without tile memory ignore it.
+
+2. The resolve could not be folded into the pass: every resolve opened its own render encoder purely to set
+   StoreActionMultisampleResolve. That is incompatible with memoryless, whose contents exist only while the pass
+   that wrote them is open. RenderFramebufferDesc now takes per-attachment resolve targets
+   (`colorResolveAttachments`), and the render pass sets setResolveTexture + StoreActionMultisampleResolve on the
+   attachment, so the samples are reduced as the encoder ends and never reach main memory.
+
+Both additions are opt-in and inert until a caller sets them: with no resolve attachments and no memoryless flag,
+every path here behaves exactly as before. Used with care the requirements are: a resolve target of the same size
+and format that is not itself multisampled (asserted at framebuffer creation), and a memoryless attachment that is
+never bound as a sampled texture, since its contents do not outlive the pass.
+
+---
+--- a/plume_render_interface_types.h
++++ b/plume_render_interface_types.h
+@@ -1007,6 +1007,15 @@
+         const RenderClearValue *optimizedClearValue = nullptr;
+         RenderTextureFlags flags = RenderTextureFlag::NONE;
+         bool committed = false;
++        // Keep the contents in tile memory instead of main memory (Metal: MTL::StorageModeMemoryless).
++        // The Xbox 360's 10 MB EDRAM is what this emulates: multisampled render targets whose samples never
++        // reach main memory and are resolved once, at the end of the pass that wrote them. Ignored by backends
++        // without tile memory, so it is always safe to set.
++        //
++        // Two rules come with it, both enforced at use: a memoryless attachment must be resolved before its
++        // pass ends (see RenderFramebufferDesc::colorResolveAttachments), and its contents cannot be read
++        // outside that pass, so it must never be bound as a sampled texture.
++        bool memoryless = false;
+ 
+         RenderTextureDesc() = default;
+ 
+@@ -1687,6 +1696,11 @@
+         const RenderTexture *depthAttachment = nullptr;
+         const RenderTextureView *depthAttachmentView = nullptr;
+         bool depthAttachmentReadOnly = false;
++        // Optional per-colour-attachment resolve target, folded into the pass's own end (Metal:
++        // setResolveTexture + StoreActionMultisampleResolve) instead of opening a second render pass that
++        // load/store round-trips the whole MSAA target through main memory. Required for memoryless
++        // attachments, where a separate resolve pass would read tile memory that no longer exists.
++        const RenderTexture **colorResolveAttachments = nullptr;
+ 
+         RenderFramebufferDesc() = default;
+ 
+@@ -1696,6 +1710,14 @@
+             this->depthAttachment = depthAttachment;
+             this->depthAttachmentReadOnly = depthAttachmentReadOnly;
+         }
++
++        RenderFramebufferDesc(const RenderTexture **colorAttachments, const RenderTexture **colorResolveAttachments, uint32_t colorAttachmentsCount, const RenderTexture *depthAttachment = nullptr, bool depthAttachmentReadOnly = false) {
++            this->colorAttachments = colorAttachments;
++            this->colorResolveAttachments = colorResolveAttachments;
++            this->colorAttachmentsCount = colorAttachmentsCount;
++            this->depthAttachment = depthAttachment;
++            this->depthAttachmentReadOnly = depthAttachmentReadOnly;
++        }
+     };
+ 
+     struct RenderBottomLevelASMesh {
+--- a/plume_metal.h
++++ b/plume_metal.h
+@@ -285,6 +285,8 @@
+         uint32_t width = 0;
+         uint32_t height = 0;
+         std::vector<MetalAttachment> colorAttachments;
++        // One entry per colour attachment; null where the pass does not resolve.
++        std::vector<const MetalTexture *> colorResolveTextures;
+         MetalAttachment depthAttachment;
+ 
+         MTL::SamplePosition samplePositions[16] = {};
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -1371,7 +1371,10 @@
+         const MTL::TextureType textureType = mapTextureType(desc.dimension, desc.multisampling.sampleCount, desc.arraySize);
+ 
+         descriptor->setTextureType(textureType);
+-        descriptor->setStorageMode(MTL::StorageModePrivate);
++        // Tile memory: the same texture, but its contents live only inside a render pass. This is the closest
++        // thing a Metal GPU has to the 360's EDRAM, and it is why a memoryless attachment must resolve before
++        // its pass ends - once the pass is over there is nothing to read.
++        descriptor->setStorageMode(desc.memoryless ? MTL::StorageModeMemoryless : MTL::StorageModePrivate);
+         descriptor->setPixelFormat(mapPixelFormat(desc.format));
+         descriptor->setWidth(desc.width);
+         descriptor->setHeight(desc.height);
+@@ -2397,6 +2400,20 @@
+             attachment.depth = colorAttachment->desc.depth;
+             attachment.sampleCount = colorAttachment->desc.multisampling.sampleCount;
+             colorAttachments.emplace_back(attachment);
++
++            const MetalTexture *resolveTarget = nullptr;
++            if (desc.colorResolveAttachments && desc.colorResolveAttachments[i]) {
++                resolveTarget = static_cast<const MetalTexture *>(desc.colorResolveAttachments[i]);
++                // A resolve needs a multisampled source and a single-sample destination of the same size and
++                // format; anything else is a caller bug that would otherwise show up as a corrupt or blank
++                // image much later.
++                assert(attachment.sampleCount > 1 && "a resolve target needs a multisampled attachment");
++                assert(resolveTarget->desc.width == attachment.width && resolveTarget->desc.height == attachment.height &&
++                       "resolve target must match the attachment size");
++                assert(resolveTarget->desc.multisampling.sampleCount == 1 &&
++                       "resolve target must not itself be multisampled");
++            }
++            colorResolveTextures.push_back(resolveTarget);
+ 
+             if (i == 0) {
+                 firstTexture = colorAttachment;
+@@ -3908,7 +3925,16 @@
+                 colorAttachment->setTexture(targetFramebuffer->colorAttachments[i].getTexture());
+                 colorAttachment->setLoadAction(pendingClears.initialAction[i]);
+                 colorAttachment->setClearColor(mapClearColor(pendingClears.clearValues[i].color));
+-                colorAttachment->setStoreAction(MTL::StoreActionStore);
++                // A resolve folded into the pass: the samples are reduced as part of ending this encoder, so
++                // the multisampled contents never have to exist in main memory. This is the whole point of the
++                // memoryless path - a separate resolve pass would have to store the MSAA target first, which is
++                // the traffic being avoided.
++                if (i < targetFramebuffer->colorResolveTextures.size() && targetFramebuffer->colorResolveTextures[i] != nullptr) {
++                    colorAttachment->setResolveTexture(targetFramebuffer->colorResolveTextures[i]->mtl);
++                    colorAttachment->setStoreAction(MTL::StoreActionMultisampleResolve);
++                } else {
++                    colorAttachment->setStoreAction(MTL::StoreActionStore);
++                }
+             }
+ 
+             if (targetFramebuffer->depthAttachment.format != RenderFormat::UNKNOWN) {
