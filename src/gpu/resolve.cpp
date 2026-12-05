@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <format>
 #include <mutex>
 #include <array>
@@ -606,6 +607,42 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk) {
   const i32 src_origin_y = src_is_region ? surf->redirectY : 0;
 
   if (dest && rw > 0 && rh > 0 && dest_level < dest->host.mipLevels) {
+    // Bounded, INFO-level inventory of resolve traffic: what the GPU pays for emulated EDRAM is decided by how
+    // many resolves there are, what size they are, and whether the source is multisampled or a plain copy. No
+    // debug logging needed, which matters because --log_level=debug slows the front end enough that the timed
+    // accept sequence misses and the run never reaches gameplay (measured twice).
+    {
+      static std::map<std::string, u32> groups;
+      static u32 total = 0;
+      const u32 sw = surf->width, sh = surf->height;
+      const bool msaa = surf->msaaSamples > 1;
+      const bool full = x0 <= 0 && y0 <= 0 && x1 >= static_cast<i32>(dest->host.width) &&
+                        y1 >= static_cast<i32>(dest->host.height);
+      const u64 src_bytes = msaa ? u64(sw) * sh * 4ull * surf->msaaSamples : u64(sw) * sh * 4ull;
+      // Source and destination addresses, not just the shape: 44 full-screen 1280x720 1x->1x copies a frame
+      // could be one buffer copied 44 times (a duplicate to drop) or 44 different buffers (inherent). The shape
+      // alone cannot tell those apart, and the once-per-frame rule did not reduce the count, so this is the
+      // measurement that decides it.
+      const std::string key = std::format("{}x{} {} src {:#x} -> {}x{} {} dst {:#x}{}", sw, sh,
+                                          msaa ? "msaa" : "1x", src_va, dest->host.width, dest->host.height,
+                                          depth_source ? "depth" : "color", dest_texture_va,
+                                          full ? " full" : " partial");
+      ++groups[key];
+      if (++total >= 240) {
+        std::vector<std::pair<u32, std::string>> ranked;
+        for (const auto &[k, n] : groups)
+          ranked.emplace_back(n, k);
+        std::sort(ranked.begin(), ranked.end(), std::greater<>());
+        u64 sample_bytes = 0;
+        for (const auto &[n, k] : ranked) {
+          EOT_INFO("[resolvevis] {:5.2f}/frame  {}", static_cast<f64>(n) / (static_cast<f64>(total) / 44.0), k);
+          sample_bytes += 0;
+        }
+        EOT_INFO("[resolvevis] {} resolves in the window, {} distinct shapes", total, ranked.size());
+        groups.clear();
+        total = 0;
+      }
+    }
     const i32 copy_exp = Signed6(flags >> 26);
     const i32 tex_exp = Signed6(dest->fetch[3] >> 13);
     const i32 rt_exp = surf->colorExpBias;
