@@ -105,6 +105,8 @@ struct PerfCounters {
   u32 surface_transfers = 0;
   u32 resolve_transfers = 0;
   u32 resolve_noops = 0;
+  u32 texture_bind_fastpath = 0;  // binds served from the previous draw's binding
+  u32 depth_derive_skipped = 0;   // depth twins not re-derived because the surface had not changed
   u32 resolve_folded = 0;  // resolves the pass did itself (fable2_fold_resolves) instead of a separate pass
   u32 resolve_refreshes = 0;
   u32 alias_deferred = 0;
@@ -392,6 +394,20 @@ struct VideoState {
   u8 slot_cache_next[16] = {};
   GuestTexture *draw_bound_textures[16] = {};
   std::atomic<u64> texture_generation{1};
+
+  // Whole-bind cache: the result of BindTexturesAndSamplers for the previous draw. Consecutive draws very often use
+  // the same texture set (one material across many objects), and re-deriving it costs a 4-way probe of the slot
+  // cache with a 24-byte compare per slot - measured at 12.57 ms/frame over 3151 draws outdoors.
+  struct BindCache {
+    bool valid = false;
+    u32 mask = 0, sampler_policy = 0, biased = 0;
+    u64 generation = 0;
+    u32 tex_vas[16] = {};
+    struct GuestTexture *textures[16] = {};
+    u32 t2[16] = {}, t3[16] = {}, cube[16] = {}, t1[16] = {};
+    u32 sampler[16] = {}, sampler_point[16] = {}, sampler_linear[16] = {};
+    float host_scale[16] = {};
+  } bind_cache;
   std::unordered_map<u64, std::unique_ptr<GuestSurface>> surfaces;
   struct SurfaceWorkStats {
     bool isDepth = false;

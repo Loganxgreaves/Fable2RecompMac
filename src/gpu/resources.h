@@ -195,6 +195,12 @@ struct GuestSurface {
   float clearDepth = 0.0f;
   u8 clearStencil = 0;
   u64 writeSerial = 1;
+
+  // The value of `serial` when this surface's 1x twin was last derived. A depth twin is derived by a full render
+  // pass (HelperBlit), and at night the same 1024x1024 depth map is derived into 26 destinations every frame -
+  // ~208 MB of copying, 14.7 ms of the GPU frame. This is what lets a derivation be skipped when the surface has
+  // not been written since.
+  u64 lastDeriveSerial = ~0ull;
   u64 singleSerial = 0;
   bool singleDirty = false;
   bool drawn = false;

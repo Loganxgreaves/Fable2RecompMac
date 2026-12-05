@@ -31,6 +31,10 @@
 #include <rex/cvar.h>
 REXCVAR_DEFINE_BOOL(fable2_full_height_1120, true, "Fable2",
                     "Native renderer: give 1120-wide tiled surfaces the full 720 lines");
+REXCVAR_DEFINE_BOOL(fable2_skip_unchanged_depth_derive, false, "Fable2",
+                    "Native renderer: do not re-derive a depth twin whose surface has not been written since its "
+                    "last derivation. Measured 2026-12-05 (ABABAB, 3 samples each): 20.03 vs 20.08 ms GPU - no "
+                    "effect, because these depth surfaces are written every frame, so the copies are genuine");
 REXCVAR_DEFINE_BOOL(fable2_fold_resolves, false, "Fable2",
                     "Native renderer: fold a surface twin's MSAA resolve into the pass that drew it, instead of a "
                     "separate full-screen resolve pass (needs the twin never sampled before that pass ends)");
@@ -706,6 +710,15 @@ bool BroadcastSingleToHost(VideoState &s, GuestSurface &surf) {
 }
 
 bool DeriveDepthSingle(VideoState &s, GuestSurface &surf) {
+  // Nothing has written this surface since its twin was derived, so the twin already holds this image and the blit
+  // would write identical bytes. This is only ever a save, never a change of content: `serial` bumps on every write
+  // to the surface, so equality means "the source cannot have changed".
+  if (REXCVAR_GET(fable2_skip_unchanged_depth_derive) && surf.single.valid() &&
+      surf.lastDeriveSerial == surf.serial) {
+    ++s.perf.depth_derive_skipped;
+    return true;
+  }
+  surf.lastDeriveSerial = surf.serial;
   GpuTimingMark(s, s.command_list, kGpuCatResolveDepth);
   LogTransfer(s, surf, surf.content == GuestSurface::Content::Cleared ? "clear depth twin"
                                                                         : "derive depth twin");

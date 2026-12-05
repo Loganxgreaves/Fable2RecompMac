@@ -126,6 +126,9 @@ REXCVAR_DEFINE_BOOL(fable2_debug_dump_fur, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_debug_hero_composite, false, "Fable2",
                     "Debug: log the draws into 512x512 colour targets and the resolves into the hero/dog "
                     "composite textures (placement of the coat)");
+REXCVAR_DEFINE_BOOL(fable2_bind_fastpath, false, "Fable2",
+                    "Native renderer: reuse the previous draw's texture binding when the set is identical "
+                    "(skips the per-slot probe, which costs 12.57 ms/frame at 3151 draws)");
 REXCVAR_DEFINE_STRING(fable2_skip_ps, "", "Fable2",
                       "Debug: comma-separated pixel shader hashes whose draws are skipped");
 REXCVAR_DEFINE_INT32(fable2_tess_segments, 16, "Fable2",
@@ -2484,6 +2487,46 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     sc.samplerLinearIndices[i] = kSamplerLinearClamp;
   }
   const u64 generation = s.texture_generation.load(std::memory_order_relaxed);
+  // Same texture set as the previous draw? Then the binding is already known: restore it instead of probing the
+  // slot cache 16 times. Refused when any of those textures can have changed under us (video planes written every
+  // frame, a resolve-owned mirror, a queued alias copy), because those must go through the slow path's checks.
+  if (REXCVAR_GET(fable2_bind_fastpath)) {
+    auto &bc = s.bind_cache;
+    bool same = bc.valid && bc.mask == texture_mask && bc.generation == generation &&
+                bc.sampler_policy == sampler_policy;
+    for (u32 slot = 0; same && slot < 16; ++slot) {
+      if (!(texture_mask & (1u << slot)))
+        continue;
+      const u32 va = dev.U32(dev::kTextureObject0 + 4 * slot);
+      GuestTexture *gt = bc.textures[slot];
+      if (va != bc.tex_vas[slot] || !gt || !gt->host.texture || gt->aliasPending || gt->lastResolve ||
+          gt->resolveOwned || gt->format == xe::TextureFormat::k_8)
+        same = false;
+    }
+    if (same) {
+      for (u32 slot = 0; slot < 16; ++slot) {
+        if (!(texture_mask & (1u << slot)))
+          continue;
+        GuestTexture *gt = bc.textures[slot];
+        gt->lastUseFrame = s.guest_frames;
+        gt->lastSampledFrame = s.guest_frames;
+        TransitionLocked(s, gt->host, plume::RenderTextureLayout::SHADER_READ);
+        s.draw_bound_textures[slot] = gt;
+        sc.texture2DIndices[slot] = bc.t2[slot];
+        sc.texture3DIndices[slot] = bc.t3[slot];
+        sc.textureCubeIndices[slot] = bc.cube[slot];
+        sc.texture1DIndices[slot] = bc.t1[slot];
+        sc.samplerIndices[slot] = bc.sampler[slot];
+        sc.samplerPointIndices[slot] = bc.sampler_point[slot];
+        sc.samplerLinearIndices[slot] = bc.sampler_linear[slot];
+        sc.texHostScale[slot] = bc.host_scale[slot];
+      }
+      sc.biasedTextures = bc.biased;
+      s.perf.texture_bind_fastpath++;
+      return;
+    }
+    bc.valid = false;
+  }
   for (u32 slot = 0; slot < 16; ++slot)
     s.draw_bound_textures[slot] = nullptr;
   bool copied_while_binding = false;
@@ -2822,6 +2865,28 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     for (u32 slot = 0; slot < 16; ++slot)
       if (GuestTexture *bound = s.draw_bound_textures[slot])
         TransitionLocked(s, bound->host, plume::RenderTextureLayout::SHADER_READ);
+
+  // Remember what this bind produced, so an identical set next draw needs none of the work above.
+  if (REXCVAR_GET(fable2_bind_fastpath)) {
+    auto &bc = s.bind_cache;
+    bc.valid = true;
+    bc.mask = texture_mask;
+    bc.generation = generation;
+    bc.sampler_policy = sampler_policy;
+    bc.biased = sc.biasedTextures;
+    for (u32 slot = 0; slot < 16; ++slot) {
+      bc.textures[slot] = (texture_mask & (1u << slot)) ? s.draw_bound_textures[slot] : nullptr;
+      bc.tex_vas[slot] = bc.textures[slot] ? dev.U32(dev::kTextureObject0 + 4 * slot) : 0;
+      bc.t2[slot] = sc.texture2DIndices[slot];
+      bc.t3[slot] = sc.texture3DIndices[slot];
+      bc.cube[slot] = sc.textureCubeIndices[slot];
+      bc.t1[slot] = sc.texture1DIndices[slot];
+      bc.sampler[slot] = sc.samplerIndices[slot];
+      bc.sampler_point[slot] = sc.samplerPointIndices[slot];
+      bc.sampler_linear[slot] = sc.samplerLinearIndices[slot];
+      bc.host_scale[slot] = sc.texHostScale[slot];
+    }
+  }
 }
 
 bool UploadZeroBuffer(VideoState &s, UploadAlloc *out) {
