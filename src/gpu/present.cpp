@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <format>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -102,6 +103,10 @@ REXCVAR_DEFINE_BOOL(fable2_lazy_render_pass, true, "Fable2",
                     "Native renderer: a render pass ends only when a draw needs another framebuffer");
 
 namespace eot::gpu { extern std::atomic<u64> g_pop_events, g_pop_draws; }
+
+REXCVAR_DECLARE(bool, fable2_diag_pass_draws);
+REXCVAR_DECLARE(int32_t, fable2_diag_passdraws_frames);
+
 namespace eot::gpu {
 
 namespace {
@@ -791,7 +796,23 @@ void LogPerfLocked(VideoState &s) {
       static u32 began_w = 0, began_h = 0, began_att = 0;
       // fable2_diag_pass_draws: one line per pass with the draws it holds. A pass with no
       // draws at a large size is a copy/clear, which is where the resolve bill hides.
+      // A budget, because this logs every pass of every frame and a night street has 208 passes a frame:
+      // enabled unattended it wrote 112k lines in 20 s, which is worse than no diagnostic. The first N frames
+      // are logged individually; the passes are also grouped, so 208 passes can be read as "N of size S with D
+      // draws" rather than as 208 lines.
+      static u64 pass_log_until = 0;
+      static bool pass_log_armed = false;
+      static std::map<std::string, u64> pass_groups;
       if (REXCVAR_QUERY(bool, fable2_diag_pass_draws)) {
+        if (!pass_log_armed) {
+          pass_log_armed = true;
+          pass_log_until = state().guest_frames + u64(std::max(1, REXCVAR_GET(fable2_diag_passdraws_frames)));
+        }
+      } else {
+        pass_log_armed = false;
+      }
+      const bool pass_logging = pass_log_armed && state().guest_frames <= pass_log_until;
+      if (pass_logging) {
         if (begin) {
           ResetPassDrawCounter();
           began_w = w;
@@ -803,8 +824,29 @@ void LogPerfLocked(VideoState &s) {
           std::string hash_list;
           for (const auto &[ps_hash, vs_hash] : hashes)
             hash_list += std::format(" ps{:016x}vs{:016x}", ps_hash, vs_hash);
-          EOT_INFO("[passdraws] {}x{} att {} draws {}{}", began_w ? began_w : w, began_h ? began_h : h,
-                   began_att ? began_att : attachments, draws, hash_list);
+          const u32 gw = began_w ? began_w : w, gh = began_h ? began_h : h;
+          const u32 ga = began_att ? began_att : attachments;
+          const std::string key = std::format("{}x{} att {}", gw, gh, ga);
+          ++pass_groups[key];
+          EOT_INFO("[passdraws] {}x{} att {} draws {}{}", gw, gh, ga, draws, hash_list);
+          if (pass_log_armed && state().guest_frames > pass_log_until && !pass_groups.empty()) {
+            u64 total = 0;
+            for (const auto &[k, n] : pass_groups)
+              total += n;
+            std::vector<std::pair<u64, std::string>> ranked;
+            for (const auto &[k, n] : pass_groups)
+              ranked.emplace_back(n, k);
+            std::sort(ranked.begin(), ranked.end(), std::greater<>());
+            EOT_INFO("[passgroups] {} passes over {} frames:", total,
+                     REXCVAR_GET(fable2_diag_passdraws_frames));
+            for (size_t i = 0; i < ranked.size() && i < 12; ++i)
+              EOT_INFO("[passgroups]   {:.1f}/frame  {}", static_cast<f64>(ranked[i].first) /
+                           static_cast<f64>(std::max(1, REXCVAR_GET(fable2_diag_passdraws_frames))),
+                       ranked[i].second);
+            pass_groups.clear();
+            pass_log_armed = false;
+            REXCVAR_SET(fable2_diag_pass_draws, false);  // one-shot: an unattended run must not rely on a human
+          }
 #if defined(__APPLE__)
           // Name the caller of a big zero-draw pass: that is what a copy/clear is, and the
           // stack is the only thing that says which of them emitted it. Throttled, because

@@ -69,6 +69,9 @@ REXCVAR_DEFINE_BOOL(fable2_debug_depth_always, false, "Fable2", "Debug: depth te
 REXCVAR_DEFINE_BOOL(fable2_debug_cull_none, false, "Fable2", "Debug: no face culling");
 REXCVAR_DEFINE_BOOL(fable2_pop_counter, false, "Fable2", "Diagnostic: count objects that vanish for 1-3 frames ([pops]; the smoke test turns it on)");
 REXCVAR_DEFINE_BOOL(fable2_pull_preswap, false, "Fable2", "Native renderer: vertex-pulled 8-in-32 data is byte-swapped on the CPU while copied (the shader skips it)");
+REXCVAR_DEFINE_INT32(fable2_diag_passdraws_frames, 3, "Fable2",
+                    "Diagnostic: how many frames fable2_diag_pass_draws logs individually before grouping "
+                    "(it writes one line per pass, and a night street has 208 passes a frame)");
 REXCVAR_DEFINE_BOOL(fable2_diag_pass_draws, false, "Fable2",
                     "Diagnostic: log every render pass with its size and how many draws it holds "
                     "(distinguishes a pass that draws from one that only copies or clears)");
