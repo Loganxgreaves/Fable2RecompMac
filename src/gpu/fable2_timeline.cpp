@@ -32,6 +32,9 @@ REXCVAR_DEFINE_INT32(fable2_timeline, 0, "Fable2",
 REXCVAR_DEFINE_INT32(fable2_timeline_gap_us, 200, "Fable2", "Diagnostic: timeline gaps shorter than this are ignored");
 REXCVAR_DEFINE_BOOL(fable2_timeline_draws, false, "Fable2",
                     "Diagnostic: timeline also records per-draw capture (overflows the 4096-slot recorder in busy scenes)");
+REXCVAR_DEFINE_BOOL(fable2_instrument, true, "Fable2",
+                    "Diagnostic: the timeline and wait instrumentation. Off measures what the checks themselves cost, "
+                    "because a diagnostic that is not free has to prove it is cheap");
 REXCVAR_DEFINE_BOOL(fable2_lock_watch, true, "Fable2",
                     "Diagnostic: time the wait before the contended locks and report it with the frame counters");
 }  // namespace
@@ -42,7 +45,13 @@ i64 NowNs() {
       .count();
 }
 
-bool Active() { return g_draws.load(std::memory_order_relaxed) || g_recording.load(std::memory_order_relaxed); }
+bool Instrumented() { return REXCVAR_GET(fable2_instrument); }
+
+bool Active() {
+  if (!Instrumented())
+    return false;
+  return g_draws.load(std::memory_order_relaxed) || g_recording.load(std::memory_order_relaxed);
+}
 bool RecordingDraws() { return g_draws.load(std::memory_order_relaxed); }
 
 u32 ThreadIndex() { return t_thread; }
@@ -96,6 +105,8 @@ void Dump() {
 }
 
 void FrameBegin() {
+  if (!Instrumented())
+    return;
   if (!t_claimed) {  // the frame's opener is the game thread
     t_thread = 0;
     t_claimed = true;
@@ -192,6 +203,8 @@ Guard::~Guard() {
 i64 BeginWait() { return fable2::tl::NowNs(); }
 
 void EndWait(lockwait::Gauge &g, i64 begin) {
+  if (!fable2::tl::Instrumented())
+    return;
   const i64 end = fable2::tl::NowNs();
   g.threshold_ns = fable2::tl::GapThresholdNs();
   g.Add(end - begin);
@@ -200,7 +213,7 @@ void EndWait(lockwait::Gauge &g, i64 begin) {
 }
 
 void ReportIfDue() {
-  if (!fable2::tl::LockWatchEnabled())
+  if (!fable2::tl::LockWatchEnabled() || !fable2::tl::Instrumented())
     return;
   gauge.EndFrame();
   render_wait.EndFrame();

@@ -13,7 +13,8 @@ using i64 = std::int64_t;
 using u32 = std::uint32_t;
 
 i64 NowNs();
-bool Active();          // a capture is armed: call sites may record
+bool Active();          // a capture is armed AND instrumentation is switched on
+bool Instrumented();    // fable2_instrument: the whole diagnostic path can be switched off at runtime
 bool RecordingDraws();  // per-draw capture explicitly asked for
 u32 ThreadIndex();
 void ClaimThread(u32 index);  // the render thread claims slot 1
