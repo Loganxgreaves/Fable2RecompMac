@@ -6,6 +6,7 @@
 #include "gpu/bind_policy.h"
 #include "gpu/zpass_policy.h"
 #include "gpu/draw_merge_policy.h"
+#include "gpu/scene_dump.h"
 #include "gpu/lockwatch.h"
 #include "gpu/queries.h"
 
@@ -129,6 +130,9 @@ REXCVAR_DEFINE_BOOL(fable2_debug_dump_fur, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_debug_hero_composite, false, "Fable2",
                     "Debug: log the draws into 512x512 colour targets and the resolves into the hero/dog "
                     "composite textures (placement of the coat)");
+REXCVAR_DEFINE_INT32(fable2_scene_dump, 0, "Fable2",
+                   "Native renderer: dump one frame's scene (camera + draw list) as JSON for the Bevy hybrid, "
+                   "then switch itself off. 0 = off, N = dump the frame at which guest_frames reaches N");
 REXCVAR_DEFINE_BOOL(fable2_merge_probe, false, "Fable2",
                     "Native renderer: measure (do not perform) draw merges, counting why adjacent draws "
                     "could not be combined. Costs about 1 ms a frame");
@@ -1448,6 +1452,17 @@ u64 DrawSortKey(const DrawPacket &pk, u32 *depth_func) {
 
 namespace {
 
+// Pass 3 of the Bevy hybrid: the guest's own view-projection for this frame, mirrored to file scope so the scene
+// dump can include it. The camera registry below is function-local, and the dump runs on a different draw.
+struct SceneCameraMirror {
+  bool valid = false;
+  u64 frame = ~0ull;
+  u32 rt0 = 0;
+  float area = 0.0f;  // viewport area this camera was read from
+  float vp[16] = {};
+};
+SceneCameraMirror g_scene_camera;
+
 struct BufferPool {
   std::mutex mutex;
   std::vector<IndexCacheChunk> chunks;
@@ -1750,6 +1765,31 @@ VertexMirrorCache &vertex_mirrors() {
   static VertexMirrorCache c;
   return c;
 }
+
+// Pass 2/3 of the Bevy hybrid: find the host bytes behind a bound vertex buffer.
+//
+// A draw names its data as (buffer, offset). That buffer may be the pool's mapped copy, or - once a chunk is
+// promoted - the VRAM mirror, which the CPU cannot read. VRAM mirrors are byte-identical copies at the same offsets,
+// so matching on either pointer and returning the pool chunk's CPU pointer gives the same bytes either way.
+const u8 *PoolCpuForBuffer(BufferPool &pool, const plume::RenderBuffer *buffer) {
+  if (!buffer)
+    return nullptr;
+  std::lock_guard lock(pool.mutex);
+  for (const auto &ch : pool.chunks) {
+    if (ch.buffer.get() == buffer || (ch.vram && ch.vram.get() == buffer))
+      return ch.cpu;
+  }
+  return nullptr;
+}
+
+const u8 *SceneDumpCpuFor(const plume::RenderBuffer *buffer) {
+  if (const u8 *p = PoolCpuForBuffer(vertex_mirrors().pool, buffer))
+    return p;
+  if (const u8 *p = PoolCpuForBuffer(index_pool(), buffer))
+    return p;
+  return UploadRingCpuFor(buffer);
+}
+
 constexpr u64 kVertexMirrorChunkBytes = 16ull << 20;
 constexpr u64 kVertexMirrorBudgetBytes = 256ull << 20;
 constexpr u32 kVertexMirrorMaxBytes = 32u << 20;
@@ -3217,7 +3257,9 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   if (AutoMipChainTakesDraw(ps ? ps->hash : 0))
     return false;  // fable2_bake_auto_mips: this level is built from level 0
   pk.hasCameraVP = false;
-  if (Settings::Taa() || Settings::DiagVerbosity() >= 2) {
+  // The scene dump needs the camera, and TAA is off in the play configuration, so without this the whole block -
+  // and therefore the camera - never runs.
+  if (Settings::Taa() || Settings::DiagVerbosity() >= 2 || REXCVAR_GET(fable2_scene_dump) > 0) {
     struct CameraByTarget {
       u32 rt0 = 0;
       float vp[16] = {};
@@ -3241,7 +3283,17 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
     const float xs = std::fabs(dev.F32(dev::kVportXScale)), ys = std::fabs(dev.F32(dev::kVportYScale));
     const bool frame_sized = std::fabs(xs * 2.0f - static_cast<float>(kGuestRenderWidth)) < 1.0f &&
                              std::fabs(ys * 2.0f - static_cast<float>(kGuestRenderHeight)) < 1.0f;
-    if (projected && !geom.rectList && frame_sized && rt0) {
+    if (REXCVAR_GET(fable2_scene_dump) > 0) {
+      static u64 gate_logged = ~0ull;
+      if (gate_logged != s.guest_frames) {
+        gate_logged = s.guest_frames;
+        EOT_INFO("[scenedump] camera gate: projected {} rectList {} frame_sized {} rt0 {:#x} xs {:.2f} ys {:.2f} "
+                 "vp_addr {}",
+                 projected, geom.rectList, frame_sized, rt0, xs, ys,
+                 static_cast<unsigned>(taa::kViewProjectionVa));
+      }
+    }
+    if (projected && !geom.rectList && rt0) {
       if (const auto *m = eot::mem::at<eot::be<float>>(taa::kViewProjectionVa)) {
         CameraByTarget *slot = nullptr;
         for (CameraByTarget &c : cameras)
@@ -3269,6 +3321,18 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
                   : 0.0f;
           slot->skip = taa::FastCameraGate(static_cast<u32>(slot - cameras), motion,
                                            static_cast<float>(InternalRenderWidth()));
+          // The biggest viewport in the frame is the player's view; shadow maps, mask targets and previews are all
+          // smaller. `frame_sized` above cannot be used for this title - its viewport scale reads 128, so the check
+          // against the guest's 1280 never passed and the camera was never recorded at all.
+          const float area = (xs * 2.0f) * (ys * 2.0f);
+          if (!g_scene_camera.valid || s.guest_frames != g_scene_camera.frame || area > g_scene_camera.area) {
+            g_scene_camera.valid = true;
+            g_scene_camera.frame = s.guest_frames;
+            g_scene_camera.rt0 = rt0;
+            g_scene_camera.area = area;
+            for (u32 i = 0; i < 16; ++i)
+              g_scene_camera.vp[i] = m[i];
+          }
         }
         camera_last = slot;
       }
@@ -5110,6 +5174,165 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     mp.indexCount = cur.indexCount;
     mp.baseVertex = cur.baseVertex;
     mp.constHash = cur.constantsKey;
+  }
+
+  // Pass 1 of the Bevy hybrid: gather this frame's draws. Writing happens once, at the last draw of the frame.
+  {
+    static SceneDumpFrame dump;
+    static u32 dump_frame = 0;
+    // Armed = dump whichever frame is being drawn now, overwriting the file each frame. Matching an absolute guest
+    // frame number required knowing it in advance, and the game froze before reaching the armed frame.
+    const i32 want = REXCVAR_GET(fable2_scene_dump);
+    // One complete document per arming: gather the first frame after arming, and write it as soon as the next frame
+    // starts. Writing the whole file after every draw made the file unreadable while it was live (and cost ~600 MB of
+    // writes a frame).
+    static bool dumped = false;
+    if (want <= 0) {
+      dumped = false;
+      dump_frame = 0;
+    } else if (!dumped) {
+      if (dump_frame == 0) {
+        dump = SceneDumpFrame{};
+        dump_frame = s.guest_frames;
+        dump.frame = static_cast<u32>(s.guest_frames);
+        dump.hasCamera = pk.hasCameraVP;
+        for (int i = 0; i < 16; ++i)
+          dump.camera[i] = pk.cameraVP[i];
+        dump.targets[0] = pk.targets.colorVa[0];
+        dump.targets[3] = pk.targets.depthVa;
+      } else if (dump_frame != s.guest_frames) {
+        // Keep the richest frame seen while armed, not the first. Single-frame sampling kept landing on sub-passes
+        // (shadow, mask, UI) whose largest draw was a few hundred vertices, even when the live counter said 1253
+        // draws a frame - so the picture was one small object magnified.
+        u64 total_verts = 0;
+        for (const SceneDumpDraw &d : dump.draws)
+          total_verts += d.vertexCount;
+        static u64 best_verts = 0;
+        if (total_verts > best_verts) {
+          best_verts = total_verts;
+          WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
+          EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far)", dump.frame, dump.draws.size(),
+                   total_verts);
+        }
+        dump = SceneDumpFrame{};
+        dump_frame = s.guest_frames;
+        dump.hasCamera = false;
+      }
+    }
+    if (want > 0 && !dumped) {
+      // The per-draw camera is only set for "scene consumer" shaders, so it is usually absent. The registry mirror is
+      // the guest's own view-projection for the frame-sized target, which is the one to render from.
+      if (g_scene_camera.valid) {
+        dump.hasCamera = true;
+        for (int i = 0; i < 16; ++i)
+          dump.camera[i] = g_scene_camera.vp[i];
+      } else if (!dump.hasCamera && pk.hasCameraVP) {
+        dump.hasCamera = true;
+        for (int i = 0; i < 16; ++i)
+          dump.camera[i] = pk.cameraVP[i];
+      }
+      // The guest's own VS float constants (c0..c255), read straight from the device registers. The uploaded block
+      // can be a stale leftover (s.vs_float_constants_stale) and on this title it held no matrix at all.
+      if (dump.guestVsConstsSize == 0) {
+        constexpr u32 kRegs = 256, kBytesPer = 16;
+        u64 off = dump.blob.size();
+        bool any = false;
+        for (u32 i = 0; i < kRegs * kBytesPer; ++i) {
+          const u32 w = dev.U32(dev::kVsFloatConstants + i);
+          if (w) any = true;
+          const u8 b[4] = {static_cast<u8>(w & 0xFF), static_cast<u8>((w >> 8) & 0xFF),
+                           static_cast<u8>((w >> 16) & 0xFF), static_cast<u8>((w >> 24) & 0xFF)};
+          dump.blob.insert(dump.blob.end(), b, b + 4);
+        }
+        if (any) {
+          dump.guestVsConstsOffset = off;
+          dump.guestVsConstsSize = kRegs * kBytesPer;
+        } else {
+          dump.blob.resize(off);
+        }
+      }
+      SceneDumpDraw r;
+      r.vs = vs ? vs->hash : 0;
+      r.ps = ps ? ps->hash : 0;
+      r.layout = reinterpret_cast<u64>(pk.layout);
+      r.topology = static_cast<u32>(pk.topology);
+      r.vertexCount = pk.vertexCount;
+      r.indexCount = pk.index_count;
+      r.indexed = pk.indexed || pk.hasCached;
+      r.index32 = pk.hasCached ? pk.cached.is32 : true;
+      r.baseVertex = pk.host_base_vertex;
+      r.streamCount = pk.max_slot + 1;
+      if (r.streamCount > 16)
+        r.streamCount = 16;
+      for (u32 i = 0; i < r.streamCount; ++i) {
+        // The true stride, as bound: pk.strides[] is not populated for every path, and an inferred stride reads
+        // vertices at the wrong offsets, which shows up as geometry kilometres wide.
+        r.streams[i].vertexStrideBytes = pk.slots[i].stride;
+        r.streams[i].stride = pk.slots[i].stride;
+        const bool bound = pk.views[i].buffer.ref != nullptr;
+        if (!bound)
+          continue;
+        // Copy this stream's bytes out of the upload ring so the consumer can decode them without the port.
+        const u8 *base = SceneDumpCpuFor(pk.views[i].buffer.ref);
+        const u64 offset = pk.views[i].buffer.offset;
+        // Copy what the draw actually reads - count x stride - not the whole view, which is the entire pool chunk
+        // (the first attempt wrote 658 MB of geometry for one frame).
+        const u64 stride = pk.slots[i].stride;
+        u64 size = stride ? u64(pk.vertexCount) * stride : u64(pk.views[i].size);
+        size = std::min<u64>(size, pk.views[i].size);
+        size = std::min<u64>(size, 16ull << 20);
+        if (!base || size == 0)
+          continue;
+        r.streams[i].blobOffset = dump.blob.size();
+        r.streams[i].blobSize = size;
+        dump.blob.insert(dump.blob.end(), base + offset, base + offset + size);
+      }
+      // The uploaded constant blocks: the per-draw transforms live here, and there is no other way for a consumer to
+      // see them. Small (a few KB a draw).
+      auto copy_consts = [&](const UploadAlloc &alloc, u64 *off, u64 *size) {
+        if (!alloc.cpu || alloc.size == 0 || alloc.size > (1ull << 20))
+          return;
+        *off = dump.blob.size();
+        *size = alloc.size;
+        dump.blob.insert(dump.blob.end(), alloc.cpu, alloc.cpu + alloc.size);
+      };
+      copy_consts(pk.vs_consts, &r.vsConstsOffset, &r.vsConstsSize);
+      copy_consts(pk.ps_consts, &r.psConstsOffset, &r.psConstsSize);
+      // Indices: the port owns these in the index ring, so they can be copied too.
+      {
+        const u8 *src = nullptr;
+        u64 count = pk.index_count, elem = 0;
+        if (pk.hasCached) {
+          src = pk.cached.cpu;
+          elem = pk.cached.is32 ? 4 : 2;
+        } else if (pk.index_alloc && pk.index_alloc.cpu) {
+          src = pk.index_alloc.cpu;
+          elem = 4;
+          r.index32 = true;
+        }
+        if (src && count && count <= (1u << 21)) {
+          r.indexBlobOffset = dump.blob.size();
+          r.indexBlobSize = count * elem;
+          dump.blob.insert(dump.blob.end(), src, src + count * elem);
+        }
+      }
+      // The input layout, so the bytes above mean something to a consumer that is not this port.
+      if (pk.layout) {
+        for (const auto &el : pk.layout->elements) {
+          SceneDumpElement out;
+          out.name = SemanticName(el.semanticName, &out.semantic);
+          out.semanticIndex = el.semanticIndex;
+          out.format = static_cast<u32>(el.format);
+          out.slot = el.slotIndex;
+          out.offset = el.alignedByteOffset;
+          r.elements.push_back(out);
+        }
+      }
+      r.textureMask = pk.texHeaderMask;
+      for (u32 i = 0; i < 16; ++i)
+        r.textureKeys[i] = RenderTargetKey(pk.texHeaders[i]);
+      dump.draws.push_back(r);
+    }
   }
   lap(s.perf.record_ms);
   if (Settings::DiagFrame() > 0 && s.guest_frames + 1 == static_cast<u64>(Settings::DiagFrame()) && ProbeArmed())

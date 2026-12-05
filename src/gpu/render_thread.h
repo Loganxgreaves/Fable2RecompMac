@@ -49,6 +49,7 @@ u64 UploadRingCapturedFrames();
 
 bool UploadAllocate(u64 size, u64 alignment, UploadAlloc *out);
 bool UploadBytes(const void *src, u64 size, u64 alignment, UploadAlloc *out);
+const u8 *UploadRingCpuFor(const plume::RenderBuffer *buffer);
 
 u64 UploadRingBytesThisFrame();
 u64 UploadRingCapacityBytes(u32 *chunks = nullptr);

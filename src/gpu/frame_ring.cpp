@@ -809,6 +809,19 @@ bool UploadAllocate(u64 size, u64 alignment, UploadAlloc *out) {
   return false;
 }
 
+// Pass 2 of the Bevy hybrid: a draw names its vertex data by buffer + offset, but the bytes live in the upload
+// ring's mapped memory. This hands back the CPU base for a ring buffer so a scene dump can read the data back out.
+const u8 *UploadRingCpuFor(const plume::RenderBuffer *buffer) {
+  if (!buffer)
+    return nullptr;
+  std::lock_guard lock(g_ring_mutex);
+  for (auto &slot : ring().chunks)
+    for (auto &chunk : slot)
+      if (chunk.buffer.get() == buffer)
+        return chunk.cpu;
+  return nullptr;
+}
+
 bool UploadBytes(const void *src, u64 size, u64 alignment, UploadAlloc *out) {
   if (!UploadAllocate(size, alignment, out))
     return false;

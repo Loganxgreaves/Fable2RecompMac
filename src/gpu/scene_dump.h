@@ -1,0 +1,143 @@
+// The Bevy hybrid's interchange, pass 2: one frame of scene, with the geometry bytes.
+//
+// Pass 1 proved the plumbing with metadata only. This adds the two things a renderer actually needs: the input
+// layout (so the consumer decodes vertices without guessing) and the vertex/index bytes themselves, copied out of
+// the port's mapped upload ring. See docs/BEVY-HYBRID-PLAN.md.
+//
+// Everything here is written once per arming, off the frame budget, from a cvar that defaults to 0.
+#pragma once
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace eot::gpu {
+
+struct SceneDumpElement {
+  u32 semantic = 0;   // which semantic name: 0 POSITION, 1 NORMAL, 2 TEXCOORD, 3 BLENDINDICES, 4 BLENDWEIGHT,
+                      // 5 COLOR, 6 TANGENT, 7 BINORMAL, 8 other (the name is also written as a string)
+  u32 semanticIndex = 0;
+  u32 format = 0;     // plume::RenderFormat value, opaque to the consumer except as an identity
+  u32 slot = 0;
+  u32 offset = 0;     // bytes within the vertex
+  std::string name;   // the semantic name as the port knows it
+};
+
+struct SceneDumpDraw {
+  u64 vs = 0, ps = 0;
+  u64 layout = 0;
+  u32 topology = 0;
+  u32 vertexCount = 0;
+  u32 indexCount = 0;
+  bool indexed = false;
+  bool index32 = false;
+  i32 baseVertex = 0;
+  u32 streamCount = 0;
+  struct {
+    u32 stride = 0;
+    u32 vertexStrideBytes = 0;
+    u64 blobOffset = 0;  // into the .bin, where this stream's bytes start
+    u64 blobSize = 0;
+  } streams[16];
+  u64 indexBlobOffset = 0;
+  u64 indexBlobSize = 0;
+  u64 vsConstsOffset = 0, vsConstsSize = 0;
+  u64 psConstsOffset = 0, psConstsSize = 0;
+  std::vector<SceneDumpElement> elements;
+  u32 textureMask = 0;
+  u32 textureKeys[16] = {};
+};
+
+struct SceneDumpFrame {
+  u32 frame = 0;
+  bool hasCamera = false;
+  float camera[16] = {};
+  u32 targets[4] = {};
+  std::vector<SceneDumpDraw> draws;
+  u64 guestVsConstsOffset = 0, guestVsConstsSize = 0;  // the guest's own VS float register file
+  std::vector<u8> blob;  // every draw's vertex and index bytes, back to back
+};
+
+inline const char *SemanticName(const char *name, u32 *code) {
+  auto eq = [name](const char *n) {
+    if (!name || !n)
+      return false;
+    for (size_t i = 0;; ++i) {
+      if (n[i] != name[i])
+        return false;
+      if (!n[i])
+        return true;
+    }
+  };
+  if (eq("POSITION")) { *code = 0; return "POSITION"; }
+  if (eq("NORMAL")) { *code = 1; return "NORMAL"; }
+  if (eq("TEXCOORD")) { *code = 2; return "TEXCOORD"; }
+  if (eq("BLENDINDICES")) { *code = 3; return "BLENDINDICES"; }
+  if (eq("BLENDWEIGHT")) { *code = 4; return "BLENDWEIGHT"; }
+  if (eq("COLOR")) { *code = 5; return "COLOR"; }
+  if (eq("TANGENT")) { *code = 6; return "TANGENT"; }
+  if (eq("BINORMAL")) { *code = 7; return "BINORMAL"; }
+  *code = 8;
+  return name ? name : "";
+}
+
+// Writes frame.json and frame.bin. Returns false if either cannot be opened.
+inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_path, const SceneDumpFrame &f) {
+  FILE *bin = std::fopen(bin_path.c_str(), "wb");
+  if (!bin)
+    return false;
+  if (!f.blob.empty())
+    std::fwrite(f.blob.data(), 1, f.blob.size(), bin);
+  std::fclose(bin);
+
+  FILE *out = std::fopen(json_path.c_str(), "wb");
+  if (!out)
+    return false;
+  std::fprintf(out, "{\"frame\":%u,\"hasCamera\":%s,\"camera\":[", f.frame, f.hasCamera ? "true" : "false");
+  for (int i = 0; i < 16; ++i)
+    std::fprintf(out, "%s%.6f", i ? "," : "", f.camera[i]);
+  std::fprintf(out, "],\"targets\":[%u,%u,%u,%u],\"bin\":\"frame.bin\",\"blobBytes\":%zu,\"guestVsConsts\":[%llu,%llu],\"draws\":[",
+               f.targets[0], f.targets[1], f.targets[2], f.targets[3], f.blob.size(),
+               static_cast<unsigned long long>(f.guestVsConstsOffset),
+               static_cast<unsigned long long>(f.guestVsConstsSize));
+  for (size_t d = 0; d < f.draws.size(); ++d) {
+    const SceneDumpDraw &r = f.draws[d];
+    std::fprintf(out,
+                 "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"layout\":\"%016llx\",\"topology\":%u,"
+                 "\"vertexCount\":%u,\"indexCount\":%u,\"indexed\":%s,\"index32\":%s,\"baseVertex\":%d,"
+                 "\"indexBlob\":[%llu,%llu],\"vsConsts\":[%llu,%llu],\"psConsts\":[%llu,%llu],\"streams\":[",
+                 d ? "," : "", static_cast<unsigned long long>(r.vs), static_cast<unsigned long long>(r.ps),
+                 static_cast<unsigned long long>(r.layout), r.topology, r.vertexCount, r.indexCount,
+                 r.indexed ? "true" : "false", r.index32 ? "true" : "false", r.baseVertex,
+                 static_cast<unsigned long long>(r.indexBlobOffset),
+                 static_cast<unsigned long long>(r.indexBlobSize),
+                 static_cast<unsigned long long>(r.vsConstsOffset),
+                 static_cast<unsigned long long>(r.vsConstsSize),
+                 static_cast<unsigned long long>(r.psConstsOffset),
+                 static_cast<unsigned long long>(r.psConstsSize));
+    for (u32 s = 0; s < r.streamCount && s < 16; ++s)
+      std::fprintf(out, "%s{\"stride\":%u,\"blob\":[%llu,%llu]}", s ? "," : "", r.streams[s].vertexStrideBytes,
+                   static_cast<unsigned long long>(r.streams[s].blobOffset),
+                   static_cast<unsigned long long>(r.streams[s].blobSize));
+    std::fprintf(out, "],\"elements\":[");
+    for (size_t e = 0; e < r.elements.size(); ++e) {
+      const SceneDumpElement &el = r.elements[e];
+      std::fprintf(out, "%s{\"semantic\":\"%s\",\"code\":%u,\"index\":%u,\"format\":%u,\"slot\":%u,\"offset\":%u}",
+                   e ? "," : "", el.name.c_str(), el.semantic, el.semanticIndex, el.format, el.slot, el.offset);
+    }
+    std::fprintf(out, "],\"textures\":[");
+    bool first = true;
+    for (u32 s = 0; s < 16; ++s) {
+      if (!(r.textureMask & (1u << s)))
+        continue;
+      std::fprintf(out, "%s{\"slot\":%u,\"key\":%u}", first ? "" : ",", s, r.textureKeys[s]);
+      first = false;
+    }
+    std::fprintf(out, "]}");
+  }
+  std::fprintf(out, "]}\n");
+  std::fclose(out);
+  return true;
+}
+
+}  // namespace eot::gpu
