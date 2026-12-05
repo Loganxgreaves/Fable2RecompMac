@@ -157,6 +157,11 @@ struct DrawPacket {
   bool velocity = false;
   // The pixel textures' headers when the draw was recorded (bit n of the mask:
   // slot n recorded); the replay looks the textures up by these.
+  // The pull sites the shader was given, {slot, strideDwords, offsetDwords, formatFlags} each. Captured here
+  // because BindPullSites needs the live microcode, which only exists at capture time - reconstructing it later
+  // returns no sites at all.
+  u32 pull_sites[16][4] = {};
+  bool has_pull_sites = false;
   u32 texHeaderMask = 0;
   u32 texHeaders[16][6] = {};
 };

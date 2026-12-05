@@ -1110,7 +1110,7 @@ bool PulledSlice(DeviceView dev, const GuestShader &vs, u32 slot, u32 dwords, u3
 
 bool UploadVertexPullTable(DeviceView dev, const GuestShader &vs, const std::vector<u8> &pulled_slots,
                            u64 *table_va, u32 stream0_va = 0, u32 stream0_bytes = 0, u32 vtx_lo = 0,
-                           u32 vtx_hi = 0) {
+                           u32 vtx_hi = 0, u32 (*out_sites)[4] = nullptr) {
   struct Entry {
     u64 address;
     u32 sizeDwords;
@@ -1120,6 +1120,14 @@ bool UploadVertexPullTable(DeviceView dev, const GuestShader &vs, const std::vec
   Entry table[96 + kPullSites] = {};
   PullSiteEntry sites[kPullSites];
   BindPullSites(dev, vs, sites);
+  if (out_sites) {
+    for (u32 i = 0; i < kPullSites; ++i) {
+      out_sites[i][0] = sites[i].slot;
+      out_sites[i][1] = sites[i].strideDwords;
+      out_sites[i][2] = static_cast<u32>(sites[i].offsetDwords);
+      out_sites[i][3] = sites[i].formatFlags;
+    }
+  }
   std::memcpy(&table[96], sites, sizeof(sites));
   std::vector<u8> slots = pulled_slots;
   for (const PullSiteEntry &site : sites)
@@ -1463,6 +1471,7 @@ struct SceneCameraMirror {
 };
 SceneCameraMirror g_scene_camera;
 static u32 dump_no_base = 0, dump_zero_size = 0;
+static u32 pull_ok = 0, pull_bad_fetch = 0, pull_no_src = 0, pull_no_layout = 0, pull_from_packet = 0;
 
 struct BufferPool {
   std::mutex mutex;
@@ -3401,10 +3410,11 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
       vtx_lo = geom.startVertex;
       vtx_hi = geom.startVertex + geom.vertexCount - 1;
     }
+    pk.has_pull_sites = true;
     if (!UploadVertexPullTable(dev, *vs, pulled_slots, &pk.vertex_pull_table,
                                up_stream ? geom.stream0OverrideVa : 0u,
                                up_stream ? geom.vertexCount * geom.stream0OverrideStride : 0u, vtx_lo,
-                               vtx_hi)) {
+                               vtx_hi, pk.pull_sites)) {
       Dropped("vertex pulling upload failed", 0x6030);
       return false;
     }
@@ -5215,6 +5225,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
                    "zero-size {}",
                    dump.frame, dump.draws.size(), total_verts, dump_no_base, dump_zero_size);
+          EOT_INFO("[scenedump] pull sites: ok {}, bad fetch {}, no source {}, no shader layout {}, from packet {}",
+                   pull_ok, pull_bad_fetch, pull_no_src, pull_no_layout, pull_from_packet);
         }
         dump = SceneDumpFrame{};
         dump_frame = s.guest_frames;
@@ -5328,6 +5340,84 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           r.indexBlobOffset = dump.blob.size();
           r.indexBlobSize = count * elem;
           dump.blob.insert(dump.blob.end(), src, src + count * elem);
+        }
+      }
+      // Vertex-pulled draws (no bound layout): the shader fetches its own attributes through the pull table, so the
+      // dump has to reconstruct the binding from what the port already works out for the shader - the pull sites and
+      // the declaration. Without this the scene's own geometry is the part a consumer cannot see.
+      if (pk.layout == nullptr && vs) {
+        DeviceView pdev = Device(pk.device_va);
+        pdev.snapshot = pk.window.image;
+        pdev.snapshotSize = kDeviceSnapshotBytes;
+        pdev.pages = DeviceWindow::PageTable();
+        PullSiteEntry sites[kPullSites];
+        if (pk.has_pull_sites) {
+          // Captured at draw time: re-deriving them here needs the live microcode and returns nothing.
+          for (u32 i = 0; i < kPullSites; ++i) {
+            sites[i].slot = pk.pull_sites[i][0];
+            sites[i].strideDwords = pk.pull_sites[i][1];
+            sites[i].offsetDwords = static_cast<i32>(pk.pull_sites[i][2]);
+            sites[i].formatFlags = pk.pull_sites[i][3];
+          }
+          ++pull_from_packet;
+        } else {
+          BindPullSites(pdev, *vs, sites);
+        }
+        // The semantic comes from the shader's own layout records, not the D3D declaration: pull draws do not bind
+        // one, which is why the first attempt added nothing (444 draws still had no POSITION). `BindPullSites`
+        // already reads usage/usageIndex from exactly these words.
+        const u32 *layouts = vs->entry ? EntryVertexLayouts(*vs->entry) : nullptr;
+        const u32 layout_count = vs->entry ? vs->entry->vertexLayoutCount : 0;
+        if (!layouts)
+          ++pull_no_layout;
+        r.streamCount = 0;
+        for (u32 e = 0; e < kPullSites; ++e) {
+          if (!(sites[e].slot & 0x80000000u))
+            continue;
+          const u32 slot = sites[e].slot & 0x7F;
+          if (slot >= 96 || !layouts || e >= layout_count)
+            continue;
+          const u32 w0 = layouts[e * 2];
+          const u8 elem_usage = static_cast<u8>(w0 & 0xF);
+          const u8 elem_usage_index = static_cast<u8>((w0 >> 4) & 0xF);
+          const u32 fc = dev::kFetchConstants + 8u * slot;
+          const u32 d0 = pdev.U32(fc), d1 = pdev.U32(fc + 4);
+          if ((d0 & 3) != 3) {
+            ++pull_bad_fetch;
+            continue;
+          }
+          u32 dwords = (d1 >> 2) & 0xFFFFFF;
+          dwords = std::min<u32>(dwords, 1u << 20);
+          const u8 *src = dwords ? mem::phys<u8>(d0 & ~3u) : nullptr;
+          if (!src) {
+            ++pull_no_src;
+            continue;
+          }
+          ++pull_ok;
+          SceneDumpElement pel;
+          switch (static_cast<DeclUsage>(elem_usage)) {
+          case DeclUsage::Position: pel.semantic = 0; pel.name = "POSITION"; break;
+          case DeclUsage::Normal: pel.semantic = 1; pel.name = "NORMAL"; break;
+          case DeclUsage::TexCoord: pel.semantic = 2; pel.name = "TEXCOORD"; break;
+          case DeclUsage::BlendIndices: pel.semantic = 3; pel.name = "BLENDINDICES"; break;
+          case DeclUsage::BlendWeight: pel.semantic = 4; pel.name = "BLENDWEIGHT"; break;
+          case DeclUsage::Color: pel.semantic = 5; pel.name = "COLOR"; break;
+          case DeclUsage::Tangent: pel.semantic = 6; pel.name = "TANGENT"; break;
+          case DeclUsage::Binormal: pel.semantic = 7; pel.name = "BINORMAL"; break;
+          default: pel.semantic = 8; pel.name = "OTHER"; break;
+          }
+          pel.semanticIndex = elem_usage_index;
+          pel.format = sites[e].formatFlags & 0xFF;
+          pel.slot = e;
+          pel.offset = static_cast<u32>(sites[e].offsetDwords) * 4;
+          r.elements.push_back(pel);
+          r.streams[e].stride = sites[e].strideDwords * 4;
+          r.streams[e].vertexStrideBytes = sites[e].strideDwords * 4;
+          r.streams[e].blobOffset = dump.blob.size();
+          r.streams[e].blobSize = u64(dwords) * 4;
+          dump.blob.insert(dump.blob.end(), src, src + u64(dwords) * 4);
+          if (e + 1 > r.streamCount)
+            r.streamCount = e + 1;
         }
       }
       // The input layout, so the bytes above mean something to a consumer that is not this port.
