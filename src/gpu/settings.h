@@ -37,6 +37,10 @@ struct Settings {
   static double FovScale();
   static i32 Anisotropy();
   static i32 Msaa();
+  static bool SkipDeadResolves();
+  static i32 SkipDeadStreak();
+  static bool ResolveOncePerFrame();
+
   static i32 QualityLevel();
   static i32 ShadowCascades();
   static i32 ShadowMapSize();

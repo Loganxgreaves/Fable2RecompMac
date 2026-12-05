@@ -119,6 +119,7 @@ struct PerfCounters {
   u64 vertex_bytes = 0, index_bytes = 0, constant_bytes = 0;
   u64 pull_bytes = 0, pull_draws = 0, pull_mirrored_bytes = 0;  // vertex pulling: guest buffers copied per draw
   u32 dead_resolves = 0;
+  u32 skipped_resolves = 0;
   f64 gpu_ms = 0;
   u32 gpu_frames = 0;
   std::map<u32, std::pair<f64, u32>> gpu_cats;

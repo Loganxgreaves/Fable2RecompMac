@@ -76,6 +76,16 @@ REXCVAR_DEFINE_INT32(eot_shadow_map_size, 0, "EdgeOfTime/Graphics", "Shadow map 
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(eot_anisotropy, 16, "EdgeOfTime/Graphics", "Anisotropic filtering level")
     .range(0, 16);
+// Drop a full-cover resolve whose destination has been provably unread for several resolves running. Fable 2
+// resolves a 1280x720 target every frame that is 100% dead and sampled zero times - a full-screen copy for
+// nobody. Off switch kept so a bad picture can be attributed in one restart.
+REXCVAR_DEFINE_BOOL(fable2_skip_dead_resolves, true, "Fable2",
+                    "Drop full-cover resolves whose destination has gone unread");
+REXCVAR_DEFINE_INT32(fable2_skip_dead_streak, 3, "Fable2",
+                     "Consecutive dead resolves before one is dropped");
+// The scene target is resolved twice per frame; the second overwrites the first before any read.
+REXCVAR_DEFINE_BOOL(fable2_resolve_once_per_frame, true, "Fable2",
+                    "Allow at most one full-cover resolve per destination per frame");
 REXCVAR_DEFINE_INT32(eot_msaa, 0, "EdgeOfTime/Graphics", "MSAA sample count")
     .range(0, 8)
     .validator([](std::string_view v) {
@@ -174,6 +184,10 @@ bool Settings::SceneCopyRefresh() { return REXCVAR_GET(eot_scene_copy_refresh); 
 double Settings::FovScale() { return REXCVAR_GET(eot_fov_scale); }
 i32 Settings::Anisotropy() { return REXCVAR_GET(eot_anisotropy); }
 i32 Settings::Msaa() { return REXCVAR_GET(eot_msaa); }
+
+bool Settings::SkipDeadResolves() { return REXCVAR_GET(fable2_skip_dead_resolves); }
+i32 Settings::SkipDeadStreak() { return REXCVAR_GET(fable2_skip_dead_streak); }
+bool Settings::ResolveOncePerFrame() { return REXCVAR_GET(fable2_resolve_once_per_frame); }
 i32 Settings::QualityLevel() { return REXCVAR_GET(eot_debug_quality_level); }
 i32 Settings::ShadowCascades() { return REXCVAR_GET(eot_shadow_cascades); }
 i32 Settings::ShadowMapSize() { return REXCVAR_GET(eot_shadow_map_size); }

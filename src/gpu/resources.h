@@ -127,6 +127,10 @@ struct GuestTexture {
   u64 perfSamples = 0;
   u64 perfResolves = 0;
   u64 perfDeadResolves = 0;
+  // Consecutive resolves after which the destination was never sampled. A texture that has been dead for
+  // several resolves running is being written for nobody, and a full-cover resolve of it can be dropped.
+  u32 deadStreak = 0;
+  u64 perfSkippedResolves = 0;
   std::shared_ptr<ResolvePacket> lastResolve;
 };
 

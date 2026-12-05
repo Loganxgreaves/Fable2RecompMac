@@ -625,6 +625,38 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk) {
                   dest->height, dest->tiled ? "tiled" : "linear");
       }
     }
+    // A second full-cover resolve of the same destination inside one frame overwrites what the first one produced
+    // before anything can read it. The scene colour target is resolved twice per frame at 2x samples and half of
+    // those resolves are counted dead, which is this. The cost of being wrong is a sample seeing last frame's
+    // content - one frame stale, self-correcting - against not paying a full-screen 2x sample move.
+    if (Settings::ResolveOncePerFrame() && dest->lastResolvedFrame == s.guest_frames && dx == 0 && dy == 0 &&
+        x0 == 0 && y0 == 0 && rw >= static_cast<i32>(dest->width) &&
+        rh >= static_cast<i32>(dest->height) && dest->host.mipLevels == 1) {
+      dest->perfSkippedResolves++;
+      s.perf.skipped_resolves++;
+      static u64 logged_once = 0;
+      if (logged_once++ < 6 || logged_once % 900 == 0)
+        EOT_WARN("[resolve] skipped a repeat full-cover resolve to {:#x} {}x{} in frame {} ({} skipped total)",
+                 dest_texture_va, dest->width, dest->height, s.guest_frames, dest->perfSkippedResolves);
+      return;
+    }
+
+    // A resolve that has been provably unread for several frames running is work for nobody. Only full-cover
+    // resolves of single-mip destinations are dropped: a partial resolve leaves the rest of the image valid, so
+    // dropping it would change what a later sample sees, whereas a full cover overwrites everything anyway.
+    if (Settings::SkipDeadResolves() && dest->deadStreak >= Settings::SkipDeadStreak() && dx == 0 && dy == 0 &&
+        x0 == 0 && y0 == 0 && rw >= static_cast<i32>(dest->width) &&
+        rh >= static_cast<i32>(dest->height) && dest->host.mipLevels == 1) {
+      dest->perfSkippedResolves++;
+      s.perf.skipped_resolves++;
+      static u64 logged = 0;
+      if (logged++ < 8 || logged % 600 == 0)
+        EOT_WARN("[resolve] skipped a dead full-cover resolve to {:#x} {}x{} (dead for {} resolves, {} skipped "
+                 "total)",
+                 dest_texture_va, dest->width, dest->height, dest->deadStreak, dest->perfSkippedResolves);
+      return;
+    }
+
     std::shared_ptr<GuestTexture> dest_ref;
     if (auto it = s.textures.find(dest_texture_va); it != s.textures.end())
       dest_ref = it->second;
@@ -638,6 +670,7 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk) {
       target.resolvedMipMask |= 1u << level;
       target.lastUseFrame = s.guest_frames;
       const bool dead = target.lastResolvedFrame && target.lastSampledFrame < target.lastResolvedFrame;
+      target.deadStreak = dead ? target.deadStreak + 1 : 0;
       if (dead) {
         s.perf.dead_resolves++;
         target.perfDeadResolves++;
