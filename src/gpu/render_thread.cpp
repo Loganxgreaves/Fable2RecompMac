@@ -532,6 +532,18 @@ u64 RenderThreadLastCommitted() { return queue().next_seq - 1; }
 
 u64 RenderThreadExecuted() { return queue().executed.load(std::memory_order_acquire); }
 
+// True when every command submitted has been consumed and the render thread has gone back to sleep. In that
+// state there is no outstanding GPU work, so a caller waiting for a sequence number that the consumer never
+// reached can safely be told the work is done - it was never going to be reached, because the producer has
+// submitted everything it intends to for now.
+bool RenderThreadDrained() {
+  auto &q = queue();
+  if (!q.active.load(std::memory_order_acquire))
+    return true;
+  return q.head.load(std::memory_order_acquire) == q.tail.load(std::memory_order_acquire) &&
+         q.consumer_sleeping.load(std::memory_order_acquire);
+}
+
 void RenderThreadStop() {
   auto &q = queue();
   q.stop.store(true, std::memory_order_release);

@@ -162,7 +162,13 @@ bool DeliverOneCallback() {
       return false;
     }
     cb = g_pending_callbacks.front();
-    if (eot::gpu::RenderThreadActive() && eot::gpu::RenderThreadExecuted() < cb.seq) {
+    // Hold only while the renderer genuinely has work outstanding. Holding on the sequence number alone
+    // deadlocked under load: the guest waits for this callback before submitting more work, the render thread
+    // has nothing left to execute, so the sequence is never reached. Measured as a permanent freeze in any
+    // scene heavy enough to make the renderer lag - which is why it looked like a boss-fight bug, and why
+    // rendering at 0.35 scale (fast frames, no lag) never froze.
+    const bool renderer_draining = eot::gpu::RenderThreadActive() && !eot::gpu::RenderThreadDrained();
+    if (renderer_draining && eot::gpu::RenderThreadExecuted() < cb.seq) {
       const int64_t waited = NowNs() - cb.queued_ns;
       const int64_t limit = CallbackHoldMaxNs();
       if (limit > 0 && cb.queued_ns != 0 && waited < limit) {

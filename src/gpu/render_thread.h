@@ -224,6 +224,7 @@ bool RenderThreadActive();
 // resolves publish).
 u64 RenderThreadLastCommitted();
 u64 RenderThreadExecuted();
+bool RenderThreadDrained();
 void RenderThreadStop();
 
 class RenderEnqueue {
