@@ -50,7 +50,12 @@ REXCVAR_DEFINE_INT32(fable2_poke_addr, 0, "Fable2", "Guest address to write when
 REXCVAR_DEFINE_INT32(fable2_poke_value, 0, "Fable2", "32-bit value to write at fable2_poke_addr");
 REXCVAR_DEFINE_INT32(fable2_poke_apply, 0, "Fable2", "Bump to write fable2_poke_value at fable2_poke_addr");
 
+REXCVAR_DEFINE_INT32(fable2_diff_snapshot, 0, "Fable2", "Bump to capture the heap for a later diff");
+REXCVAR_DEFINE_INT32(fable2_diff_report, 0, "Fable2",
+                     "Bump after spending money: lists addresses whose value fell by a small amount");
+
 std::atomic<bool> g_started{false};
+std::vector<u8> g_snapshot;
 
 rex::u32 Swap32(rex::u32 v) { return __builtin_bswap32(v); }
 
@@ -108,6 +113,53 @@ void Fable2MemoryPatchStart() {
           EOT_WARN("[patch] poke {:#010x}: {} -> {}", at, Swap32(before), value);
         } else {
           EOT_WARN("[patch] poke: guest memory not ready");
+        }
+      }
+
+      // Snapshot / diff: the only method immune to duplicate values and unknown encodings. Capture, let the
+      // human spend a known amount, then the address that fell by exactly that amount is the purse.
+      static i32 seen_snap = REXCVAR_GET(fable2_diff_snapshot);
+      const i32 snap = REXCVAR_GET(fable2_diff_snapshot);
+      if (snap != seen_snap) {
+        seen_snap = snap;
+        u32 arena_base = 0, arena_end = 0;
+        auto *mem0 = rex::system::kernel_memory();
+        if (mem0 && lh::NativeHeapArena(&arena_base, &arena_end)) {
+          auto *b0 = mem0->virtual_membase();
+          g_snapshot.assign(b0 + arena_base, b0 + arena_end);
+          EOT_WARN("[patch] snapshot taken: {} MB of heap at {:#x}-{:#x}", g_snapshot.size() / (1024 * 1024),
+                   arena_base, arena_end);
+        } else {
+          EOT_WARN("[patch] snapshot: heap not ready");
+        }
+      }
+      static i32 seen_diff = REXCVAR_GET(fable2_diff_report);
+      const i32 diff = REXCVAR_GET(fable2_diff_report);
+      if (diff != seen_diff) {
+        seen_diff = diff;
+        u32 arena_base = 0, arena_end = 0;
+        auto *mem0 = rex::system::kernel_memory();
+        if (!mem0 || g_snapshot.empty() || !lh::NativeHeapArena(&arena_base, &arena_end)) {
+          EOT_WARN("[patch] diff: take a snapshot first");
+        } else {
+          auto *b0 = mem0->virtual_membase();
+          u32 reported = 0;
+          for (size_t off = 0; off + 4 <= g_snapshot.size() && reported < 24; off += 4) {
+            u32 before, after;
+            std::memcpy(&before, g_snapshot.data() + off, 4);
+            std::memcpy(&after, b0 + arena_base + off, 4);
+            before = Swap32(before);
+            after = Swap32(after);
+            if (before == after || before < after || before > 100000000u || after > 100000000u)
+              continue;
+            const u32 drop = before - after;
+            if (drop > 100000u)
+              continue;
+            EOT_WARN("[patch] diff {:#010x}: {} -> {} (dropped {})", arena_base + static_cast<u32>(off),
+                     before, after, drop);
+            ++reported;
+          }
+          EOT_WARN("[patch] diff done, {} candidate address(es) shown", reported);
         }
       }
 
