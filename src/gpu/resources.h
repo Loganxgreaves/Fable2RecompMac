@@ -52,6 +52,16 @@ struct HostTexture {
   bool isDepth = false;
   bool renderable = false;
   bool needsClear = false;
+  // Set on a multisampled surface image whose 1x twin exists (surfaces.cpp: EnsureSurfaceSingle). It lets the
+  // framebuffer that renders into this image declare the twin as its resolve target, so the samples are reduced as
+  // the pass ends instead of in a separate full-screen pass. Borrowed pointer: the twin outlives the host image,
+  // both living in the same GuestSurface.
+  HostTexture *resolveTwin = nullptr;
+  // The frame in which a framebuffer rendering into the paired MSAA image declared this texture as its resolve
+  // target. The separate resolve pass may only be skipped when this matches the current frame: a cached framebuffer
+  // made before the twin existed (or before the cvar was switched on) does not resolve, and skipping there would
+  // leave the twin holding an old image.
+  u32 foldedPassFrame = 0;
   std::vector<std::unique_ptr<plume::RenderTextureView>> mipViews;
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> mipFramebuffers;
   std::unique_ptr<plume::RenderTextureView> depthView;

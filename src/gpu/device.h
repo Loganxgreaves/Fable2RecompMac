@@ -105,6 +105,7 @@ struct PerfCounters {
   u32 surface_transfers = 0;
   u32 resolve_transfers = 0;
   u32 resolve_noops = 0;
+  u32 resolve_folded = 0;  // resolves the pass did itself (fable2_fold_resolves) instead of a separate pass
   u32 resolve_refreshes = 0;
   u32 alias_deferred = 0;
   u32 alias_copies = 0;

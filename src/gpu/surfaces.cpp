@@ -31,6 +31,9 @@
 #include <rex/cvar.h>
 REXCVAR_DEFINE_BOOL(fable2_full_height_1120, true, "Fable2",
                     "Native renderer: give 1120-wide tiled surfaces the full 720 lines");
+REXCVAR_DEFINE_BOOL(fable2_fold_resolves, false, "Fable2",
+                    "Native renderer: fold a surface twin's MSAA resolve into the pass that drew it, instead of a "
+                    "separate full-screen resolve pass (needs the twin never sampled before that pass ends)");
 REXCVAR_DEFINE_BOOL(fable2_guest_msaa, true, "Fable2",
                     "Native renderer: multisample the frame-sized surfaces the game multisamples (at launch)");
 
@@ -256,6 +259,8 @@ bool CreateHostTarget(VideoState &s, GuestSurface &surf) {
     return CreateSurfaceImage(s, surf, surf.host, samples, surf.isDepth ? "surface-ds" : "surface-rt");
   if (!CreateSurfaceImage(s, surf, surf.single, 1, surf.isDepth ? "surface-ds-1x" : "surface-rt-1x"))
     return false;
+  // The host image needs to know its twin so any framebuffer that renders into it can declare the resolve.
+  surf.host.resolveTwin = &surf.single;
   surf.host = DescribeSurfaceImage(surf, samples);
   surf.imagesAgree = true;
   surf.singleSerial = surf.writeSerial;
@@ -466,7 +471,25 @@ plume::RenderFramebuffer *GetFramebuffer(VideoState &s, HostTexture *const color
   auto it = s.framebuffers.find(key);
   if (it != s.framebuffers.end())
     return it->second.fb.get();
-  plume::RenderFramebufferDesc desc(n ? colors : nullptr, n, ds);
+  // Fold the MSAA resolve into this pass when every multisampled colour attachment has a 1x twin: the twin becomes
+  // the pass's resolve target (plume 0012), so the samples are reduced on the encoder's own store action and no
+  // separate full-screen resolve pass exists. Those passes are a large part of why a night street costs 208
+  // passes a frame. Off by default: with the fold on, anything that samples the twin before this pass ends reads
+  // an unresolveable attachment, which is a stale-image bug rather than a crash.
+  const plume::RenderTexture *resolves[4] = {};
+  bool any_resolve = false;
+  if (REXCVAR_GET(fable2_fold_resolves)) {
+    for (u32 i = 0; i < n; ++i) {
+      if (color[i] && color[i]->sampleCount > 1 && color[i]->resolveTwin && color[i]->resolveTwin->texture &&
+          color[i]->resolveTwin->sampleCount == 1 && color[i]->resolveTwin->format == color[i]->format &&
+          color[i]->resolveTwin->width == color[i]->width && color[i]->resolveTwin->height == color[i]->height) {
+        resolves[i] = color[i]->resolveTwin->texture.get();
+        color[i]->resolveTwin->foldedPassFrame = s.guest_frames;
+        any_resolve = true;
+      }
+    }
+  }
+  plume::RenderFramebufferDesc desc(n ? colors : nullptr, any_resolve ? resolves : nullptr, n, ds);
   if (ds)
     desc.depthAttachmentView = DepthTargetView(s, *depth);
   s.perf.host_framebuffers++;
@@ -632,6 +655,14 @@ bool ResolveHostToSingle(VideoState &s, GuestSurface &surf) {
   surf.perfTransfers++;
   s.perf.surface_transfers++;
   surf.resolvedSinceDraw = true;
+  // The pass this surface was drawn into already declared the twin as its resolve target, so the samples are
+  // reduced when that encoder ends and a second resolve here would be a full-screen pass for nothing.
+  if (REXCVAR_GET(fable2_fold_resolves) && surf.host.sampleCount > 1 && surf.host.resolveTwin == &surf.single &&
+      surf.single.texture && surf.single.foldedPassFrame == s.guest_frames) {
+    surf.single.needsClear = false;
+    s.perf.resolve_folded++;
+    return true;
+  }
   // A 1x source with a 1x destination is a plain copy: no samples to reduce. Doing it through
   // MetalCommandList::resolveTexture opens a whole render pass (load action + MultisampleResolve store action)
   // whose only work is the copy, and that pass is one of the zero-draw full-screen passes that dominate the frame
