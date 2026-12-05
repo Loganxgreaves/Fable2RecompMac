@@ -3,6 +3,7 @@
 
 #if defined(FABLE2_NATIVE_RENDERER)
 #include "core/logging.h"
+#include "gpu/mempatch.h"
 #include "gpu/pipeline/pipeline_cache.h"
 #endif
 #include "generated/Fable2_init.h"
@@ -156,6 +157,7 @@ class Fable2App : public rex::ReXApp {
       return;
     }
     eot::gpu::GuestShadersInit();
+    eot::gpu::Fable2MemoryPatchStart();
     // The runtime's own dialogs (on-screen keyboard, message boxes) are ImGui
     // windows drawn into the presented frame. Without this hook they were never
     // drawn: XamShowKeyboardUI (a villager's "Set Nickname") then waited for a

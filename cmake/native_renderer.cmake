@@ -82,6 +82,7 @@ target_sources(Fable2 PRIVATE
     src/gpu/fable2_vblank.cpp
     src/gpu/fable2_constants.cpp
     src/gpu/fable2_watchdog.cpp
+    src/gpu/fable2_mempatch.cpp
     src/gpu/queries.cpp
     src/gpu/writeback.cpp
     src/gpu/settings.cpp
