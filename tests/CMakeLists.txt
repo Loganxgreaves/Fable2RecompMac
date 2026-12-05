@@ -14,6 +14,7 @@ enable_testing()
 set(FABLE2_TEST_SOURCES
   main.cpp
   section1_callback_policy.cpp
+  section3_resolve_policy.cpp
 )
 
 add_executable(fable2_tests ${FABLE2_TEST_SOURCES})

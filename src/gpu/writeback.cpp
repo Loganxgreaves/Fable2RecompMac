@@ -10,6 +10,7 @@
 // averaged down to the guest size and stored at the guest texture's address in
 // its tiled layout and endianness (a frame or two late, like the queries).
 
+#include "gpu/resolve_policy.h"
 #include "gpu/writeback.h"
 
 #include <algorithm>
@@ -215,28 +216,30 @@ u64 g_cleared_frame = ~0ull;
 bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
   if (!REXCVAR_GET(fable2_resolve_writeback) || !s.command_list)
     return false;
-  const bool rgba8 = IsHeroTextureFetch(d.fetch) && d.width * d.height <= kMaxHeroTexels;
-  // The blocking handoff exists for one reason: the hero's and dog's textures are read by the CPU straight after
-  // the resolve. A 32_FLOAT destination is not that, yet it takes the same round trip - submit the open list and
-  // wait for the GPU to finish - once per frame per destination, up to 3.7 MB at 1280x720. Under load that wait
-  // is the multi-second stall, because its length is the depth of the queue it is waiting behind.
-  if (!rgba8 && REXCVAR_GET(fable2_writeback_hero_only))
-    return false;
-  if (!rgba8 && (d.format != xe::TextureFormat::k_32_FLOAT || d.width * d.height > kMaxGuestTexels ||
-                 !d.baseAddress))
-    return false;
+  // The decision (hero-only, format, size, per-frame throttle) is in resolve_policy.h so a test can assert that a
+  // blocking round trip is only taken for the readback that needs one.
+  resolve_policy::WritebackState decision;
+  decision.enabled = REXCVAR_GET(fable2_resolve_writeback) != 0;
+  decision.heroOnly = REXCVAR_GET(fable2_writeback_hero_only) != 0;
+  decision.isHeroFetch = IsHeroTextureFetch(d.fetch);
+  decision.heroSizeOk = d.width * d.height <= kMaxHeroTexels;
+  decision.isFloat32 = d.format == xe::TextureFormat::k_32_FLOAT;
+  decision.guestSizeOk = d.width * d.height <= kMaxGuestTexels;
+  decision.hasBaseAddress = d.baseAddress != 0;
+  decision.perFrameLimit = REXCVAR_GET(fable2_writeback_per_frame);
   {
     const u64 frame = s.guest_frames;
     if (frame != g_cleared_frame) {
       g_cleared_frame = frame;
       g_last_writeback_frame.clear();
     }
-    const i32 per_frame = REXCVAR_GET(fable2_writeback_per_frame);
     auto it = g_last_writeback_frame.find(d.va);
-    if (per_frame > 0 && it != g_last_writeback_frame.end() && it->second == frame)
-      return false;   // this texture was already written back this frame
-    g_last_writeback_frame[d.va] = frame;
+    decision.alreadyWrittenThisFrame = it != g_last_writeback_frame.end() && it->second == frame;
   }
+  if (!resolve_policy::ShouldQueueWriteback(decision))
+    return false;
+  g_last_writeback_frame[d.va] = s.guest_frames;
+  const bool rgba8 = decision.isHeroFetch && decision.heroSizeOk;
 
   HostTexture &h = d.host;
   const plume::RenderFormat host_format =

@@ -19,6 +19,7 @@
 #include "core/logging.h"
 #include <rex/cvar.h>
 #include "core/memory_helpers.h"
+#include "gpu/resolve_policy.h"
 #include "gpu/backend.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
@@ -625,36 +626,33 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk) {
                   dest->height, dest->tiled ? "tiled" : "linear");
       }
     }
-    // A second full-cover resolve of the same destination inside one frame overwrites what the first one produced
-    // before anything can read it. The scene colour target is resolved twice per frame at 2x samples and half of
-    // those resolves are counted dead, which is this. The cost of being wrong is a sample seeing last frame's
-    // content - one frame stale, self-correcting - against not paying a full-screen 2x sample move.
-    if (Settings::ResolveOncePerFrame() && dest->lastResolvedFrame == s.guest_frames && dx == 0 && dy == 0 &&
-        x0 == 0 && y0 == 0 && rw >= static_cast<i32>(dest->width) &&
-        rh >= static_cast<i32>(dest->height) && dest->host.mipLevels == 1) {
-      dest->perfSkippedResolves++;
-      s.perf.skipped_resolves++;
-      static u64 logged_once = 0;
-      if (logged_once++ < 6 || logged_once % 900 == 0)
-        EOT_WARN("[resolve] skipped a repeat full-cover resolve to {:#x} {}x{} in frame {} ({} skipped total)",
-                 dest_texture_va, dest->width, dest->height, s.guest_frames, dest->perfSkippedResolves);
-      return;
-    }
-
-    // A resolve that has been provably unread for several frames running is work for nobody. Only full-cover
-    // resolves of single-mip destinations are dropped: a partial resolve leaves the rest of the image valid, so
-    // dropping it would change what a later sample sees, whereas a full cover overwrites everything anyway.
-    if (Settings::SkipDeadResolves() && dest->deadStreak >= Settings::SkipDeadStreak() && dx == 0 && dy == 0 &&
-        x0 == 0 && y0 == 0 && rw >= static_cast<i32>(dest->width) &&
-        rh >= static_cast<i32>(dest->height) && dest->host.mipLevels == 1) {
-      dest->perfSkippedResolves++;
-      s.perf.skipped_resolves++;
-      static u64 logged = 0;
-      if (logged++ < 8 || logged % 600 == 0)
-        EOT_WARN("[resolve] skipped a dead full-cover resolve to {:#x} {}x{} (dead for {} resolves, {} skipped "
-                 "total)",
-                 dest_texture_va, dest->width, dest->height, dest->deadStreak, dest->perfSkippedResolves);
-      return;
+    // Both skip rules are decided by resolve_policy.h, where tests can reach them. The inputs that matter are
+    // whether this destination is the presented image or a CPU-read texture (never dropped), whether the resolve
+    // covers the whole destination (a partial one leaves valid content that a later sample would see change), and
+    // whether it has been provably unread for several resolves running.
+    {
+      resolve_policy::ResolveSkipState skip;
+      skip.skipDeadEnabled = Settings::SkipDeadResolves();
+      skip.deadStreak = dest->deadStreak;
+      skip.deadStreakThreshold = static_cast<u32>(std::max(1, Settings::SkipDeadStreak()));
+      skip.oncePerFrameEnabled = Settings::ResolveOncePerFrame();
+      skip.sameFrameAsLastResolve = dest->lastResolvedFrame == s.guest_frames;
+      skip.fullCover = dx == 0 && dy == 0 && x0 == 0 && y0 == 0 && rw >= static_cast<i32>(dest->width) &&
+                       rh >= static_cast<i32>(dest->height);
+      skip.singleMip = dest->host.mipLevels == 1;
+      skip.isPresentTarget = dest_texture_va != 0 && dest_texture_va == s.last_front_buffer_va;
+      skip.isHeroTarget = IsHeroTextureFetch(dest->fetch);
+      const resolve_policy::ResolveVerdict verdict = resolve_policy::DecideResolve(skip);
+      if (resolve_policy::ShouldSkipResolve(skip)) {
+        dest->perfSkippedResolves++;
+        s.perf.skipped_resolves++;
+        static u64 logged = 0;
+        if (logged++ < 8 || logged % 600 == 0)
+          EOT_WARN("[resolve] skipped a {} resolve to {:#x} {}x{} (dead for {} resolves, {} skipped total)",
+                   verdict == resolve_policy::ResolveVerdict::SkipDead ? "dead" : "repeat full-cover",
+                   dest_texture_va, dest->width, dest->height, dest->deadStreak, dest->perfSkippedResolves);
+        return;
+      }
     }
 
     std::shared_ptr<GuestTexture> dest_ref;
