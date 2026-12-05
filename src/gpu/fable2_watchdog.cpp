@@ -9,6 +9,7 @@
 
 #include "core/hooks.h"
 #include "gpu/render_thread.h"
+#include "gpu/fable2_timeline.h"
 #include <rex/logging.h>
 #include <fmt/format.h>
 #include <string>
@@ -96,9 +97,11 @@ void Watchdog() {
 
 void Fable2FrameBegin() {
   if (!g_started.exchange(true)) std::thread(Watchdog).detach();
+  fable2::tl::FrameBegin();
   g_frame_start_ns.store(NowNs(), std::memory_order_relaxed);
 }
 void Fable2FrameEnd() {
+  fable2::tl::FrameEnd();
   g_frame_start_ns.store(0, std::memory_order_relaxed);
   g_frame_end_ns.store(NowNs(), std::memory_order_relaxed);
 }

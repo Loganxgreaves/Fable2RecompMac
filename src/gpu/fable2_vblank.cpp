@@ -30,6 +30,7 @@
 #include <rex/thread.h>
 
 #include "gpu/callback_policy.h"
+#include "gpu/fable2_timeline.h"
 #include "gpu/queries.h"
 #include "gpu/render_thread.h"
 #include "gpu/settings.h"
@@ -518,6 +519,10 @@ void Fable2FrameBegin();
 void Fable2FrameEnd();
 namespace {
 void Fable2FramePause() {
+  fable2::tl::PauseBegin();
+  struct PauseEnd {
+    ~PauseEnd() { fable2::tl::PauseEnd(); }
+  } pause_end;
   using clock = std::chrono::steady_clock;
   constexpr auto kLockPause = std::chrono::microseconds(500);
   static clock::time_point deadline{};

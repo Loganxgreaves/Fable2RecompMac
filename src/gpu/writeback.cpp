@@ -11,6 +11,7 @@
 // its tiled layout and endianness (a frame or two late, like the queries).
 
 #include "gpu/resolve_policy.h"
+#include "gpu/fable2_timeline.h"
 #include "gpu/writeback.h"
 
 #include <algorithm>
@@ -309,6 +310,7 @@ bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
 }
 
 void CompleteWritebacksNowLocked(VideoState &s) {
+  fable2::tl::Scope tl_wb(timeline::Kind::Writeback);
   if (!s.command_list_open)
     return;
   const u32 cur = s.frame.load(std::memory_order_relaxed);

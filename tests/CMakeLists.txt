@@ -16,6 +16,7 @@ set(FABLE2_TEST_SOURCES
   section1_callback_policy.cpp
   section2_render_sequence.cpp
   section3_resolve_policy.cpp
+  section4_frame_timeline.cpp
 )
 
 add_executable(fable2_tests ${FABLE2_TEST_SOURCES})

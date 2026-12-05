@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include "gpu/render_sequence.h"
+#include "gpu/fable2_timeline.h"
 #include "gpu/render_thread.h"
 #include "gpu_capture.h"
 #include "gpu/queries.h"
@@ -145,9 +146,11 @@ void Prefetch(const RenderCommand &c) {
 
 void Execute(VideoState &s, Queue &q, RenderCommand &c) {
   switch (c.type) {
-  case RenderCommandType::Draw:
+  case RenderCommandType::Draw: {
+    fable2::tl::Scope tl_draw(timeline::Kind::Draw);
     ReplayDrawLocked(s, c.draw);
     break;
+  }
   case RenderCommandType::Clear:
     ReplayClearLocked(s, c.clear);
     break;
@@ -169,7 +172,10 @@ void Execute(VideoState &s, Queue &q, RenderCommand &c) {
     break;
   case RenderCommandType::Present:
     g_present_seq = c.seq;
-    PresentLocked(s, c.va);
+    {
+      fable2::tl::Scope tl_present(timeline::Kind::Present);
+      PresentLocked(s, c.va);
+    }
     g_present_seq = 0;
     Fable2GpuCaptureOnPresent();  // debugging: Metal frame capture between submitted frames
     PublishExecuted(q, c.seq);
@@ -429,6 +435,7 @@ void WorkerMain() {
   if (TracyIsStarted)
     tracy::SetThreadName("render");
 #endif
+  fable2::tl::ClaimThread(1);
   auto &q = queue();
   auto &s = state();
   static u64 sort_keys[kSortWindow];
@@ -460,6 +467,7 @@ void WorkerMain() {
       }
     }
     EOT_CPU_ZONE("render batch");
+    fable2::tl::Scope tl_batch(timeline::Kind::RenderExec);
     std::lock_guard lock(s.mutex);
     if (run >= 2) {
       for (u32 i = 0; i < run; ++i)

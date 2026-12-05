@@ -25,6 +25,7 @@
 #include <unordered_map>
 
 #include "gpu/pipeline/pipeline_disk_cache.h"
+#include "gpu/fable2_timeline.h"
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
 #elif defined(EOT_METAL)
@@ -1149,6 +1150,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   u32 image = 0;
   bool acquired = false;
   {
+    fable2::tl::Scope tl_acquire(timeline::Kind::Wait);
     PerfScope perf_scope(s.perf.acquire_ms);
     // Each step is timed so that a freeze triggered by losing focus names the call that blocked. The
     // stall being chased resumes when focus returns, so it must be inside this present path.
@@ -1377,6 +1379,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   s.frame_target_w = s.frame_target_h = 0;
 
   {
+    fable2::tl::Scope tl_fence(timeline::Kind::Wait);
     PerfScope perf_scope(s.perf.fence_ms);
     AdvanceAndWaitReused(s);
   }
