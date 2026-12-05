@@ -43,6 +43,15 @@ struct SceneDumpDraw {
   u64 indexBlobSize = 0;
   u64 vsConstsOffset = 0, vsConstsSize = 0;
   u64 psConstsOffset = 0, psConstsSize = 0;
+  // The port's SharedConstants block as uploaded for this draw. It is fixed state the port *builds* (texture and
+  // sampler indices, posScale/posOffset, booleans, loop constants), not guest data, and its defaults are not zero:
+  // rendering with an all-zero block collapsed every vertex. Offline consumers must use these bytes.
+  u64 sharedConstsOffset = 0, sharedConstsSize = 0;
+  // Guest header addresses of the bound textures, so an offline renderer can pair each slot with a dumped image.
+  u32 textureVas[16] = {};
+  // The render targets this draw wrote, so passes can be reconstructed rather than guessed.
+  u32 rtColor[4] = {};
+  u32 rtDepth = 0;
   std::vector<SceneDumpElement> elements;
   u32 textureMask = 0;
   u32 textureKeys[16] = {};
@@ -105,7 +114,8 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
     std::fprintf(out,
                  "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"layout\":\"%016llx\",\"topology\":%u,"
                  "\"vertexCount\":%u,\"indexCount\":%u,\"indexed\":%s,\"index32\":%s,\"baseVertex\":%d,"
-                 "\"indexBlob\":[%llu,%llu],\"vsConsts\":[%llu,%llu],\"psConsts\":[%llu,%llu],\"streams\":[",
+                 "\"indexBlob\":[%llu,%llu],\"vsConsts\":[%llu,%llu],\"psConsts\":[%llu,%llu],"
+                 "\"sharedConsts\":[%llu,%llu],\"rtColor\":[%u,%u,%u,%u],\"rtDepth\":%u,\"streams\":[",
                  d ? "," : "", static_cast<unsigned long long>(r.vs), static_cast<unsigned long long>(r.ps),
                  static_cast<unsigned long long>(r.layout), r.topology, r.vertexCount, r.indexCount,
                  r.indexed ? "true" : "false", r.index32 ? "true" : "false", r.baseVertex,
@@ -114,7 +124,10 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                  static_cast<unsigned long long>(r.vsConstsOffset),
                  static_cast<unsigned long long>(r.vsConstsSize),
                  static_cast<unsigned long long>(r.psConstsOffset),
-                 static_cast<unsigned long long>(r.psConstsSize));
+                 static_cast<unsigned long long>(r.psConstsSize),
+                 static_cast<unsigned long long>(r.sharedConstsOffset),
+                 static_cast<unsigned long long>(r.sharedConstsSize),
+                 r.rtColor[0], r.rtColor[1], r.rtColor[2], r.rtColor[3], r.rtDepth);
     for (u32 s = 0; s < r.streamCount && s < 16; ++s)
       std::fprintf(out, "%s{\"stride\":%u,\"blob\":[%llu,%llu]}", s ? "," : "", r.streams[s].vertexStrideBytes,
                    static_cast<unsigned long long>(r.streams[s].blobOffset),
@@ -130,7 +143,8 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
     for (u32 s = 0; s < 16; ++s) {
       if (!(r.textureMask & (1u << s)))
         continue;
-      std::fprintf(out, "%s{\"slot\":%u,\"key\":%u}", first ? "" : ",", s, r.textureKeys[s]);
+      std::fprintf(out, "%s{\"slot\":%u,\"key\":%u,\"va\":%u}", first ? "" : ",", s, r.textureKeys[s],
+                   r.textureVas[s]);
       first = false;
     }
     std::fprintf(out, "]}");

@@ -1267,6 +1267,10 @@ bool UploadVertexPullTable(DeviceView dev, const GuestShader &vs, const std::vec
 }
 
 std::vector<std::pair<u32, u32>> g_pending_texture_dumps;
+// Scene-dump texture pixels: each distinct guest texture the dumped frame references, written once as a PPM next to
+// frame.json. The dump previously carried slots and guest addresses but no pixels, so an offline renderer had geometry
+// and shaders but nothing to sample.
+std::vector<u32> g_pending_scene_tex_dumps;
 // Temporary (dog coat): the textures a listed vertex shader's diag draw had
 // bound, kept alive until the dump runs.
 std::vector<std::pair<std::shared_ptr<GuestTexture>, std::string>> g_pending_bound_dumps;
@@ -1472,6 +1476,7 @@ struct SceneCameraMirror {
 SceneCameraMirror g_scene_camera;
 static u32 dump_no_base = 0, dump_zero_size = 0;
 static u32 pull_ok = 0, pull_bad_fetch = 0, pull_no_src = 0, pull_no_layout = 0, pull_from_packet = 0;
+static u32 decl_used = 0, stride_from_reg = 0;
 
 struct BufferPool {
   std::mutex mutex;
@@ -5225,8 +5230,10 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
                    "zero-size {}",
                    dump.frame, dump.draws.size(), total_verts, dump_no_base, dump_zero_size);
-          EOT_INFO("[scenedump] pull sites: ok {}, bad fetch {}, no source {}, no shader layout {}, from packet {}",
-                   pull_ok, pull_bad_fetch, pull_no_src, pull_no_layout, pull_from_packet);
+          EOT_INFO("[scenedump] pull sites: ok {}, bad fetch {}, no source {}, no shader layout {}, from packet {}; "
+                   "declarations synthesised {}, strides from registers {}",
+                   pull_ok, pull_bad_fetch, pull_no_src, pull_no_layout, pull_from_packet, decl_used,
+                   stride_from_reg);
         }
         dump = SceneDumpFrame{};
         dump_frame = s.guest_frames;
@@ -5270,6 +5277,27 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         }
       }
       SceneDumpDraw r;
+      // The SharedConstants block as uploaded for this draw. Deduplicated: it is ~1.3 KB and identical for whole
+      // groups of draws, so the blob would otherwise grow by ~4 MB of repeats.
+      {
+        const u8 *shared_bytes = reinterpret_cast<const u8 *>(&sc);
+        constexpr u64 kSharedBytes = sizeof(sc);
+        static u64 last_offset = ~0ull;
+        static u8 last_bytes[kSharedBytes];
+        if (last_offset != ~0ull && std::memcmp(last_bytes, shared_bytes, kSharedBytes) == 0) {
+          r.sharedConstsOffset = last_offset;
+          r.sharedConstsSize = kSharedBytes;
+        } else {
+          r.sharedConstsOffset = dump.blob.size();
+          r.sharedConstsSize = kSharedBytes;
+          dump.blob.insert(dump.blob.end(), shared_bytes, shared_bytes + kSharedBytes);
+          std::memcpy(last_bytes, shared_bytes, kSharedBytes);
+          last_offset = r.sharedConstsOffset;
+        }
+      }
+      for (u32 i = 0; i < 4; ++i)
+        r.rtColor[i] = pk.targets.colorVa[i];
+      r.rtDepth = pk.targets.depthVa;
       r.vs = vs ? vs->hash : 0;
       r.ps = ps ? ps->hash : 0;
       r.layout = reinterpret_cast<u64>(pk.layout);
@@ -5301,7 +5329,18 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         const u64 offset = pk.views[i].buffer.offset;
         // Copy what the draw actually reads - count x stride - not the whole view, which is the entire pool chunk
         // (the first attempt wrote 658 MB of geometry for one frame).
-        const u64 stride = pk.slots[i].stride;
+        // The stride comes from the bound slot; when the port did not fill one (the layoutless scene draws), the
+        // device's stream-stride register is the authority.
+        u64 stride = pk.slots[i].stride;
+        if (stride == 0) {
+          DeviceView sdev = Device(pk.device_va);
+          sdev.snapshot = pk.window.image;
+          sdev.snapshotSize = kDeviceSnapshotBytes;
+          sdev.pages = DeviceWindow::PageTable();
+          stride = u64(sdev.U8(dev::kStreamStride0 + i)) * 4u;
+          if (stride)
+            ++stride_from_reg;
+        }
         u64 size = stride ? u64(pk.vertexCount) * stride : u64(pk.views[i].size);
         // Only clamp by the view size when the port actually set one: it is 0 on most draws, and min(x, 0) = 0 made
         // 373,586 stream copies empty, which is why 1,686 draws arrived with no bytes.
@@ -5344,6 +5383,51 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           r.indexBlobOffset = dump.blob.size();
           r.indexBlobSize = count * elem;
           dump.blob.insert(dump.blob.end(), src, src + count * elem);
+        }
+      }
+      // Draws with no bound layout object: synthesise one from the D3D vertex declaration plus the stream strides.
+      // The shader's own input records and the declaration carry usage, format, offset and stream, which is exactly
+      // what a consumer needs - the packet simply never carried a layout for these draws, and they are the scene.
+      if (pk.layout == nullptr) {
+        DeviceView ddev = Device(pk.device_va);
+        ddev.snapshot = pk.window.image;
+        ddev.snapshotSize = kDeviceSnapshotBytes;
+        ddev.pages = DeviceWindow::PageTable();
+        const u32 dcl_va = ddev.U32(dev::kVertexDeclaration);
+        const u32 dcl_count = dcl_va ? mem::load<u32>(dcl_va + obj::kDeclElementCount) : 0;
+        const DeclElement *dcl = dcl_count && dcl_count <= 32 ? mem::at<DeclElement>(dcl_va + obj::kDeclElements)
+                                                             : nullptr;
+        if (dcl) {
+          ++decl_used;
+          for (u32 e = 0; e < dcl_count; ++e) {
+            const DeclElement &el = dcl[e];
+            if (el.stream == 0xFF)
+              break;
+            const u32 stream = el.stream;
+            if (stream >= 16)
+              continue;
+            SceneDumpElement de;
+            switch (static_cast<DeclUsage>(el.usage)) {
+            case DeclUsage::Position: de.semantic = 0; de.name = "POSITION"; break;
+            case DeclUsage::Normal: de.semantic = 1; de.name = "NORMAL"; break;
+            case DeclUsage::TexCoord: de.semantic = 2; de.name = "TEXCOORD"; break;
+            case DeclUsage::BlendIndices: de.semantic = 3; de.name = "BLENDINDICES"; break;
+            case DeclUsage::BlendWeight: de.semantic = 4; de.name = "BLENDWEIGHT"; break;
+            case DeclUsage::Color: de.semantic = 5; de.name = "COLOR"; break;
+            case DeclUsage::Tangent: de.semantic = 6; de.name = "TANGENT"; break;
+            case DeclUsage::Binormal: de.semantic = 7; de.name = "BINORMAL"; break;
+            default: de.semantic = 8; de.name = "OTHER"; break;
+            }
+            de.semanticIndex = el.usageIndex;
+            de.format = static_cast<u32>(el.type) & 0x3F;
+            de.slot = stream;
+            de.offset = el.offset;
+            r.elements.push_back(de);
+            // The stride belongs to the stream, not the element.
+            if (r.streams[stream].stride == 0)
+              r.streams[stream].stride = u32(ddev.U8(dev::kStreamStride0 + stream)) * 4u;
+            r.streams[stream].vertexStrideBytes = r.streams[stream].stride;
+          }
         }
       }
       // Vertex-pulled draws (no bound layout): the shader fetches its own attributes through the pull table, so the
@@ -5437,8 +5521,22 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         }
       }
       r.textureMask = pk.texHeaderMask;
-      for (u32 i = 0; i < 16; ++i)
+      for (u32 i = 0; i < 16; ++i) {
         r.textureKeys[i] = RenderTargetKey(pk.texHeaders[i]);
+        // The fetch record is not an address; the bound texture object is in the slot's register.
+        const u32 tex_va = dev.U32(dev::kTextureObject0 + 4 * i);
+        r.textureVas[i] = tex_va;
+        if (tex_va) {
+          bool seen = false;
+          for (u32 q : g_pending_scene_tex_dumps)
+            if (q == tex_va) {
+              seen = true;
+              break;
+            }
+          if (!seen && g_pending_scene_tex_dumps.size() < 512)
+            g_pending_scene_tex_dumps.push_back(tex_va);
+        }
+      }
       dump.draws.push_back(r);
     }
   }
@@ -6052,6 +6150,15 @@ void RunPendingTextureDumpsLocked(VideoState &s) {
     }
   }
   g_pending_texture_dumps.clear();
+  for (u32 tex_va : g_pending_scene_tex_dumps) {
+    GuestTexture *gt = GetGuestTexture(s, tex_va, false);
+    if (!gt || !gt->host.texture)
+      continue;
+    char path[256];
+    std::snprintf(path, sizeof(path), "logs/scene/tex/%08x.ppm", tex_va);
+    DumpHostTextureLocked(s, gt->host, path, 1.0f, kInvalidDescriptorIndex, kIdentityFetchSwizzle);
+  }
+  g_pending_scene_tex_dumps.clear();
 }
 
 
