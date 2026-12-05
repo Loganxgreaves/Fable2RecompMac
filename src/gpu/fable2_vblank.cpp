@@ -134,6 +134,10 @@ struct PendingCallback {
 // it has lets the guest read textures that never finished uploading - observed as a world cycling between two
 // frames with missing textures. So it is opt-in, and the honest knock is that neither setting is right until
 // the circular wait is fixed properly.
+// How long the renderer may make no progress at all before a held callback is released anyway. Lagging is
+// fine and must be waited out; not moving at all is a deadlock, and no amount of waiting fixes it.
+constexpr int64_t kCallbackStallNs = 150'000'000;   // 150 ms
+
 REXCVAR_DEFINE_INT32(fable2_callback_release_ms, 0, "Fable2",
                      "Release a GPU callback held for the render thread after this many ms (0 = never)");
 int64_t CallbackHoldMaxNs() {
@@ -162,26 +166,30 @@ bool DeliverOneCallback() {
       return false;
     }
     cb = g_pending_callbacks.front();
-    // Hold only while the renderer genuinely has work outstanding. Holding on the sequence number alone
-    // deadlocked under load: the guest waits for this callback before submitting more work, the render thread
-    // has nothing left to execute, so the sequence is never reached. Measured as a permanent freeze in any
-    // scene heavy enough to make the renderer lag - which is why it looked like a boss-fight bug, and why
-    // rendering at 0.35 scale (fast frames, no lag) never froze.
-    const bool renderer_draining = eot::gpu::RenderThreadActive() && !eot::gpu::RenderThreadDrained();
-    if (renderer_draining && eot::gpu::RenderThreadExecuted() < cb.seq) {
-      const int64_t waited = NowNs() - cb.queued_ns;
-      const int64_t limit = CallbackHoldMaxNs();
-      if (limit > 0 && cb.queued_ns != 0 && waited < limit) {
+    // Hold a callback until the renderer has executed the work it refers to - but only while the renderer is
+    // actually making progress. Two conditions released it wrongly in the past:
+    //   * waiting for the sequence alone: the guest waits for this callback before submitting more, the
+    //     renderer has nothing to execute, the sequence is never reached, and the pair deadlock.
+    //   * waiting for the queue to drain: the queue can hold partial work that never executes (observed as
+    //     "20010 queued, 20000 delivered, 10 pending" at a freeze), so it never drains either.
+    // What distinguishes "lagging" from "stopped" is progress: if the renderer has not executed a single
+    // command for kCallbackStallNs, waiting longer cannot help, so the callback is delivered.
+    if (eot::gpu::RenderThreadActive() && eot::gpu::RenderThreadExecuted() < cb.seq) {
+      static u64 last_executed = 0;
+      static int64_t last_progress_ns = 0;
+      const u64 executed = eot::gpu::RenderThreadExecuted();
+      if (executed != last_executed) {
+        last_executed = executed;
+        last_progress_ns = NowNs();
+      }
+      const int64_t stalled = last_progress_ns ? NowNs() - last_progress_ns : 0;
+      const bool drained = eot::gpu::RenderThreadDrained();
+      if (!drained && stalled < kCallbackStallNs)
         return false;
-      }
-      if (limit == 0) {
-        return false;   // original behaviour: hold, even forever
-      }
       static std::atomic<uint32_t> released{0};
-      if (released.fetch_add(1) < 8)
-        REXLOG_WARN("Fable 2 vblank: held callback released after {:.0f} ms without the render thread "
-                    "reaching sequence {} (executed {})",
-                    cb.queued_ns ? waited / 1e6 : 0.0, cb.seq, eot::gpu::RenderThreadExecuted());
+      if (released.fetch_add(1) < 12)
+        REXLOG_WARN("Fable 2 vblank: callback released after {} ms with the renderer stalled at {} "
+                    "(wanted {}), drained {}", stalled / 1'000'000, executed, cb.seq, drained ? 1 : 0);
     }
     g_pending_callbacks.pop_front();
   }
