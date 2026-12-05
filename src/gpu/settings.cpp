@@ -84,7 +84,7 @@ REXCVAR_DEFINE_BOOL(fable2_skip_dead_resolves, true, "Fable2",
 REXCVAR_DEFINE_INT32(fable2_skip_dead_streak, 3, "Fable2",
                      "Consecutive dead resolves before one is dropped");
 // The scene target is resolved twice per frame; the second overwrites the first before any read.
-REXCVAR_DEFINE_BOOL(fable2_resolve_once_per_frame, true, "Fable2",
+REXCVAR_DEFINE_BOOL(fable2_resolve_once_per_frame, false, "Fable2",
                     "Allow at most one full-cover resolve per destination per frame");
 REXCVAR_DEFINE_INT32(eot_msaa, 0, "EdgeOfTime/Graphics", "MSAA sample count")
     .range(0, 8)

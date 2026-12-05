@@ -1086,6 +1086,14 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       front = FindRenderTarget(s, header);
     if (!front)
       front = GetGuestTexture(s, front_buffer_texture_va);
+      if (front) {
+        // The scan-out target is the one sample the dead-resolve accounting was missing: presentation does not
+        // bind the texture through a guest draw, so its resolve was counted dead and a dead-resolve skip turned
+        // the title screen black. Presenting it is a read.
+        front->lastSampledFrame = s.guest_frames;
+        front->lastUseFrame = s.guest_frames;
+        front->deadStreak = 0;
+      }
     if (front)
       FlushAliasCopy(s, *front);
     if (front && !front->host.valid())
