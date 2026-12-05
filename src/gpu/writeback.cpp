@@ -193,6 +193,19 @@ void ReturnReadbackBuffer(VideoState &s, std::unique_ptr<plume::RenderBuffer> b,
   g_free_sizes.push_back(bytes);
 }
 
+REXCVAR_DEFINE_INT32(fable2_writeback_per_frame, 1, "Fable2",
+                     "Complete at most this many writebacks per destination per frame (0 = no limit). Each "
+                     "writeback drains the GPU queue because the guest reads the result immediately, and a "
+                     "combat scene can queue dozens for the same texture in one frame - measured as the "
+                     "difference between a hang and a solid 60 in the Commandant fight");
+
+namespace {
+// One entry per destination written back this frame. The resolve list is rebuilt every frame, so the map is
+// cleared once per frame rather than pruned.
+std::unordered_map<u32, u64> g_last_writeback_frame;
+u64 g_cleared_frame = ~0ull;
+}  // namespace
+
 bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
   if (!REXCVAR_GET(fable2_resolve_writeback) || !s.command_list)
     return false;
@@ -200,6 +213,19 @@ bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
   if (!rgba8 && (d.format != xe::TextureFormat::k_32_FLOAT || d.width * d.height > kMaxGuestTexels ||
                  !d.baseAddress))
     return false;
+  {
+    const u64 frame = s.guest_frames;
+    if (frame != g_cleared_frame) {
+      g_cleared_frame = frame;
+      g_last_writeback_frame.clear();
+    }
+    const i32 per_frame = REXCVAR_GET(fable2_writeback_per_frame);
+    auto it = g_last_writeback_frame.find(d.va);
+    if (per_frame > 0 && it != g_last_writeback_frame.end() && it->second == frame)
+      return false;   // this texture was already written back this frame
+    g_last_writeback_frame[d.va] = frame;
+  }
+
   HostTexture &h = d.host;
   const plume::RenderFormat host_format =
       rgba8 ? plume::RenderFormat::R8G8B8A8_UNORM : plume::RenderFormat::R32_FLOAT;
