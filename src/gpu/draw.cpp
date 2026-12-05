@@ -5247,7 +5247,10 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       }
       // The guest's own VS float constants (c0..c255), read straight from the device registers. The uploaded block
       // can be a stale leftover (s.vs_float_constants_stale) and on this title it held no matrix at all.
-      if (dump.guestVsConstsSize == 0) {
+      // Capture the register file of the draw with the most vertices: the first draw of a frame is often a shadow
+      // or UI pass, and its constants are not the scene's (c1..c3 read as zero, so nothing projected).
+      static u32 consts_best_verts = 0;
+      if (dump.guestVsConstsSize == 0 || pk.vertexCount > consts_best_verts) {
         constexpr u32 kRegs = 256, kBytesPer = 16;
         u64 off = dump.blob.size();
         bool any = false;
@@ -5261,6 +5264,7 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         if (any) {
           dump.guestVsConstsOffset = off;
           dump.guestVsConstsSize = kRegs * kBytesPer;
+          consts_best_verts = pk.vertexCount;
         } else {
           dump.blob.resize(off);
         }
