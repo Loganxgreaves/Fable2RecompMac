@@ -1462,6 +1462,7 @@ struct SceneCameraMirror {
   float vp[16] = {};
 };
 SceneCameraMirror g_scene_camera;
+static u32 dump_no_base = 0, dump_zero_size = 0;
 
 struct BufferPool {
   std::mutex mutex;
@@ -5211,8 +5212,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
-          EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far)", dump.frame, dump.draws.size(),
-                   total_verts);
+          EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
+                   "zero-size {}",
+                   dump.frame, dump.draws.size(), total_verts, dump_no_base, dump_zero_size);
         }
         dump = SceneDumpFrame{};
         dump_frame = s.guest_frames;
@@ -5274,15 +5276,27 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           continue;
         // Copy this stream's bytes out of the upload ring so the consumer can decode them without the port.
         const u8 *base = SceneDumpCpuFor(pk.views[i].buffer.ref);
+        if (!base) {
+          ++dump_no_base;
+          if (dump_no_base <= 3)
+            EOT_INFO("[scenedump] no host bytes for stream {} (buffer {} offset {})", i,
+                     static_cast<const void *>(pk.views[i].buffer.ref), pk.views[i].buffer.offset);
+        }
         const u64 offset = pk.views[i].buffer.offset;
         // Copy what the draw actually reads - count x stride - not the whole view, which is the entire pool chunk
         // (the first attempt wrote 658 MB of geometry for one frame).
         const u64 stride = pk.slots[i].stride;
         u64 size = stride ? u64(pk.vertexCount) * stride : u64(pk.views[i].size);
-        size = std::min<u64>(size, pk.views[i].size);
+        // Only clamp by the view size when the port actually set one: it is 0 on most draws, and min(x, 0) = 0 made
+        // 373,586 stream copies empty, which is why 1,686 draws arrived with no bytes.
+        if (pk.views[i].size)
+          size = std::min<u64>(size, pk.views[i].size);
         size = std::min<u64>(size, 16ull << 20);
-        if (!base || size == 0)
+        if (!base || size == 0) {
+          if (base && size == 0)
+            ++dump_zero_size;
           continue;
+        }
         r.streams[i].blobOffset = dump.blob.size();
         r.streams[i].blobSize = size;
         dump.blob.insert(dump.blob.end(), base + offset, base + offset + size);
