@@ -796,6 +796,22 @@ GuestTexture *GetGuestTextureForFetch(VideoState &s, u32 header_va, const u32 fe
     if (DiagShouldLog(0x5E00 ^ header_va, &n))
       EOT_WARN("[textures] {:#x}: TextureInfo::Prepare rejected the fetch constant", header_va);
     return nullptr;
+
+  // A fetch constant whose dimensions are absurd is not a texture the guest can be using: it is a header
+  // being read out of memory that holds something else. The Commandant's arena fed 80,140 of these through
+  // in one session (6030745x1, 12323641x1), each one a multi-megabyte allocation attempt, and the game froze.
+  // Refuse them instead: the draw gets no texture rather than the process getting a 24 MB allocation.
+  {
+    const u32 w = InfoWidth(info), h = InfoHeight(info), d = InfoDepth(info);
+    constexpr u32 kMaxDim = 16384, kMaxDepth = 4096;
+    if (w == 0 || h == 0 || w > kMaxDim || h > kMaxDim || d > kMaxDepth) {
+      u32 n;
+      if (DiagShouldLog(0x5E01 ^ header_va, &n))
+        EOT_WARN("[textures] {:#x}: rejected absurd dimensions {}x{}x{} (fetch {} {} {} {})", header_va,
+                 w, h, d, fetch[0], fetch[1], fetch[2], fetch[3]);
+      return nullptr;
+    }
+  }
   }
   if (slot) {
     u32 n;
