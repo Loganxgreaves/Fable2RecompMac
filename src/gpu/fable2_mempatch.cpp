@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <string>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -43,6 +44,12 @@ REXCVAR_DEFINE_INT32(fable2_patch_apply, 0, "Fable2",
 REXCVAR_DEFINE_INT32(fable2_patch_limit, 64, "Fable2",
                      "Maximum number of matches to patch in one scan (0 = all)");
 
+REXCVAR_DEFINE_INT32(fable2_peek_addr, 0, "Fable2", "Guest address to dump when fable2_peek_apply changes");
+REXCVAR_DEFINE_INT32(fable2_peek_apply, 0, "Fable2", "Bump to dump 48 bytes at fable2_peek_addr");
+REXCVAR_DEFINE_INT32(fable2_poke_addr, 0, "Fable2", "Guest address to write when fable2_poke_apply changes");
+REXCVAR_DEFINE_INT32(fable2_poke_value, 0, "Fable2", "32-bit value to write at fable2_poke_addr");
+REXCVAR_DEFINE_INT32(fable2_poke_apply, 0, "Fable2", "Bump to write fable2_poke_value at fable2_poke_addr");
+
 std::atomic<bool> g_started{false};
 
 rex::u32 Swap32(rex::u32 v) { return __builtin_bswap32(v); }
@@ -61,6 +68,49 @@ void Fable2MemoryPatchStart() {
     i32 seen_trigger = REXCVAR_GET(fable2_patch_apply);
     for (;;) {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      // Peek: dump bytes at a guest address, for finding a value inside a known record.
+      static i32 seen_peek = REXCVAR_GET(fable2_peek_apply);
+      const i32 peek = REXCVAR_GET(fable2_peek_apply);
+      if (peek != seen_peek) {
+        seen_peek = peek;
+        const u32 at = static_cast<u32>(REXCVAR_GET(fable2_peek_addr));
+        auto *mem0 = rex::system::kernel_memory();
+        auto *b0 = mem0 ? mem0->virtual_membase() : nullptr;
+        if (b0 && at) {
+          std::string hex;
+          for (int i = 0; i < 48; ++i)
+            hex += std::format("{:02x}", static_cast<u8>(b0[at + i]));
+          EOT_WARN("[patch] peek {:#010x}: {}", at, hex);
+          for (int i = 0; i + 4 <= 48; i += 4) {
+            u32 v;
+            std::memcpy(&v, b0 + at + i, 4);
+            EOT_WARN("[patch]   +{:<2} u32 {}", i, Swap32(v));
+          }
+        } else {
+          EOT_WARN("[patch] peek: guest memory not ready");
+        }
+      }
+
+      // Poke: write one 32-bit value at a guest address.
+      static i32 seen_poke = REXCVAR_GET(fable2_poke_apply);
+      const i32 poke = REXCVAR_GET(fable2_poke_apply);
+      if (poke != seen_poke) {
+        seen_poke = poke;
+        const u32 at = static_cast<u32>(REXCVAR_GET(fable2_poke_addr));
+        const u32 value = static_cast<u32>(REXCVAR_GET(fable2_poke_value));
+        auto *mem0 = rex::system::kernel_memory();
+        auto *b0 = mem0 ? mem0->virtual_membase() : nullptr;
+        if (b0 && at) {
+          u32 before;
+          std::memcpy(&before, b0 + at, 4);
+          const u32 stored = Swap32(value);
+          std::memcpy(b0 + at, &stored, 4);
+          EOT_WARN("[patch] poke {:#010x}: {} -> {}", at, Swap32(before), value);
+        } else {
+          EOT_WARN("[patch] poke: guest memory not ready");
+        }
+      }
+
       const i32 trigger = REXCVAR_GET(fable2_patch_apply);
       if (trigger == seen_trigger)
         continue;
