@@ -29,6 +29,7 @@
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
 
+#include "gpu/callback_policy.h"
 #include "gpu/queries.h"
 #include "gpu/render_thread.h"
 #include "gpu/settings.h"
@@ -134,10 +135,6 @@ struct PendingCallback {
 // it has lets the guest read textures that never finished uploading - observed as a world cycling between two
 // frames with missing textures. So it is opt-in, and the honest knock is that neither setting is right until
 // the circular wait is fixed properly.
-// How long the renderer may make no progress at all before a held callback is released anyway. Lagging is
-// fine and must be waited out; not moving at all is a deadlock, and no amount of waiting fixes it.
-constexpr int64_t kCallbackStallNs = 150'000'000;   // 150 ms
-
 REXCVAR_DEFINE_INT32(fable2_callback_release_ms, 0, "Fable2",
                      "Release a GPU callback held for the render thread after this many ms (0 = never)");
 int64_t CallbackHoldMaxNs() {
@@ -159,17 +156,31 @@ bool DeliverOneCallback() {
   if (!device || !g_callback.load(std::memory_order_acquire)) {
     return false;
   }
-  // Check the guest's callback block BEFORE taking a pending callback out of the queue. The block is a guest
-  // structure that is only published once the guest is ready to receive callbacks; consuming an entry while it is
-  // zero discarded that callback permanently, and the guest then waited for a completion that could never arrive.
-  // A live sample of that freeze is every thread asleep: the game thread in NtWaitForMultipleObjectsEx, the render
-  // thread idle, this vblank thread idle.
+  // Everything below is a decision, so it is made by the policy in callback_policy.h where tests can reach it.
+  // This function only measures and acts.
   auto* memory = REX_KERNEL_MEMORY();
   const uint32_t block =
-      rex::memory::load_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(device + 10900));
-  if (!block) {
-    return false;
+      device ? rex::memory::load_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(device + 10900)) : 0;
+
+  // How long the queue front has been blocked by an unpublished guest block. Held in wall time, not ticks, so it
+  // behaves the same when a vblank is late.
+  static int64_t block_wait_since_ns = 0;
+  if (!block && !block_wait_since_ns)
+    block_wait_since_ns = NowNs();
+  else if (block)
+    block_wait_since_ns = 0;
+  const int64_t block_wait_ms = block_wait_since_ns ? (NowNs() - block_wait_since_ns) / 1'000'000 : 0;
+
+  // How long the renderer has been making no progress at all.
+  static uint64_t last_executed = 0;
+  static int64_t last_progress_ns = 0;
+  const uint64_t executed = eot::gpu::RenderThreadExecuted();
+  if (executed != last_executed) {
+    last_executed = executed;
+    last_progress_ns = NowNs();
   }
+  const int64_t stalled_ms = last_progress_ns ? (NowNs() - last_progress_ns) / 1'000'000 : 0;
+
   PendingCallback cb;
   {
     std::lock_guard lock(g_callback_mutex);
@@ -177,32 +188,36 @@ bool DeliverOneCallback() {
       return false;
     }
     cb = g_pending_callbacks.front();
-    // Hold a callback until the renderer has executed the work it refers to - but only while the renderer is
-    // actually making progress. Two conditions released it wrongly in the past:
-    //   * waiting for the sequence alone: the guest waits for this callback before submitting more, the
-    //     renderer has nothing to execute, the sequence is never reached, and the pair deadlock.
-    //   * waiting for the queue to drain: the queue can hold partial work that never executes (observed as
-    //     "20010 queued, 20000 delivered, 10 pending" at a freeze), so it never drains either.
-    // What distinguishes "lagging" from "stopped" is progress: if the renderer has not executed a single
-    // command for kCallbackStallNs, waiting longer cannot help, so the callback is delivered.
-    if (eot::gpu::RenderThreadActive() && eot::gpu::RenderThreadExecuted() < cb.seq) {
-      static u64 last_executed = 0;
-      static int64_t last_progress_ns = 0;
-      const u64 executed = eot::gpu::RenderThreadExecuted();
-      if (executed != last_executed) {
-        last_executed = executed;
-        last_progress_ns = NowNs();
-      }
-      const int64_t stalled = last_progress_ns ? NowNs() - last_progress_ns : 0;
-      const bool drained = eot::gpu::RenderThreadDrained();
-      if (!drained && stalled < kCallbackStallNs)
-        return false;
+
+    using namespace eot::gpu::callback_policy;
+    CallbackState st;
+    st.blockPublished = block != 0;
+    st.renderActive = eot::gpu::RenderThreadActive();
+    st.executed = executed;
+    st.seq = cb.seq;
+    st.drained = eot::gpu::RenderThreadDrained();
+    st.stalledMs = stalled_ms;
+    st.blockWaitMs = block_wait_ms;
+    const CallbackAction action = DecideCallback(st);
+    if (action == CallbackAction::Hold)
+      return false;
+    g_pending_callbacks.pop_front();
+    if (action == CallbackAction::Drop) {
+      static std::atomic<uint32_t> logged_drops{0};
+      if (logged_drops.fetch_add(1) < 8)
+        REXLOG_WARN("Fable 2 vblank: dropped a callback (seq {}) after {} ms - the guest published no callback "
+                    "block at {:08X}",
+                    cb.seq, block_wait_ms, device + 10900);
+      return false;
+    }
+    // Delivered, but worth knowing when it was delivered early: a sequence that never arrives is an accounting bug
+    // somewhere else, not a prompt to wait harder.
+    if (st.renderActive && executed < cb.seq) {
       static std::atomic<uint32_t> released{0};
       if (released.fetch_add(1) < 12)
         REXLOG_WARN("Fable 2 vblank: callback released after {} ms with the renderer stalled at {} "
-                    "(wanted {}), drained {}", stalled / 1'000'000, executed, cb.seq, drained ? 1 : 0);
+                    "(wanted {}), drained {}", stalled_ms, executed, cb.seq, st.drained ? 1 : 0);
     }
-    g_pending_callbacks.pop_front();
   }
   static bool logged = false;
   if (!logged) {

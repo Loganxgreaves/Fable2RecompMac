@@ -5,6 +5,10 @@
 cmake_minimum_required(VERSION 3.25)
 project(Fable2 LANGUAGES C CXX)
 
+# Policy tests: pure logic extracted from the GPU modules, no Metal/plume/rex. Off by default so a normal build is
+# untouched: cmake -DFABLE2_TESTS=ON
+option(FABLE2_TESTS "Build the host-side policy tests" OFF)
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
