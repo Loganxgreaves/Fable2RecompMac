@@ -199,6 +199,12 @@ REXCVAR_DEFINE_INT32(fable2_writeback_per_frame, 1, "Fable2",
                      "combat scene can queue dozens for the same texture in one frame - measured as the "
                      "difference between a hang and a solid 60 in the Commandant fight");
 
+// Only the hero/dog readback needs the CPU to see the result immediately; everything else can stay on the GPU
+// and be resolved normally. Applies to the 32_FLOAT destinations, which otherwise take the same blocking round
+// trip once per frame each.
+REXCVAR_DEFINE_BOOL(fable2_writeback_hero_only, true, "Fable2",
+                    "Restrict blocking resolve writebacks to hero/dog textures");
+
 namespace {
 // One entry per destination written back this frame. The resolve list is rebuilt every frame, so the map is
 // cleared once per frame rather than pruned.
@@ -210,6 +216,12 @@ bool QueueResolveWritebackLocked(VideoState &s, GuestTexture &d) {
   if (!REXCVAR_GET(fable2_resolve_writeback) || !s.command_list)
     return false;
   const bool rgba8 = IsHeroTextureFetch(d.fetch) && d.width * d.height <= kMaxHeroTexels;
+  // The blocking handoff exists for one reason: the hero's and dog's textures are read by the CPU straight after
+  // the resolve. A 32_FLOAT destination is not that, yet it takes the same round trip - submit the open list and
+  // wait for the GPU to finish - once per frame per destination, up to 3.7 MB at 1280x720. Under load that wait
+  // is the multi-second stall, because its length is the depth of the queue it is waiting behind.
+  if (!rgba8 && REXCVAR_GET(fable2_writeback_hero_only))
+    return false;
   if (!rgba8 && (d.format != xe::TextureFormat::k_32_FLOAT || d.width * d.height > kMaxGuestTexels ||
                  !d.baseAddress))
     return false;
