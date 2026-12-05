@@ -159,6 +159,17 @@ bool DeliverOneCallback() {
   if (!device || !g_callback.load(std::memory_order_acquire)) {
     return false;
   }
+  // Check the guest's callback block BEFORE taking a pending callback out of the queue. The block is a guest
+  // structure that is only published once the guest is ready to receive callbacks; consuming an entry while it is
+  // zero discarded that callback permanently, and the guest then waited for a completion that could never arrive.
+  // A live sample of that freeze is every thread asleep: the game thread in NtWaitForMultipleObjectsEx, the render
+  // thread idle, this vblank thread idle.
+  auto* memory = REX_KERNEL_MEMORY();
+  const uint32_t block =
+      rex::memory::load_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(device + 10900));
+  if (!block) {
+    return false;
+  }
   PendingCallback cb;
   {
     std::lock_guard lock(g_callback_mutex);
@@ -192,12 +203,6 @@ bool DeliverOneCallback() {
                     "(wanted {}), drained {}", stalled / 1'000'000, executed, cb.seq, drained ? 1 : 0);
     }
     g_pending_callbacks.pop_front();
-  }
-  auto* memory = REX_KERNEL_MEMORY();
-  const uint32_t block =
-      rex::memory::load_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(device + 10900));
-  if (!block) {
-    return false;
   }
   static bool logged = false;
   if (!logged) {
