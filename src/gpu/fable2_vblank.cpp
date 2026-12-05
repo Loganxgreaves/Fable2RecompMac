@@ -267,9 +267,14 @@ void StartThread() {
             if (delivered >= logged_at + 2000) {
               logged_at = delivered;
               std::lock_guard lock(g_callback_mutex);
-              REXLOG_INFO("Fable 2 GPU callbacks: {} queued, {} delivered, {} pending",
+              // The gap is the number of sequence numbers committed and neither executed nor dropped. It was the
+              // whole freeze and it used to be invisible; now every periodic report states it. Zero is the only
+              // acceptable value at rest.
+              const auto &q = eot::gpu::RenderThreadGap();
+              REXLOG_INFO("Fable 2 GPU callbacks: {} queued, {} delivered, {} pending | sequence gap {} "
+                          "(committed {}, executed {}, dropped {})",
                           g_callbacks_queued.load(std::memory_order_relaxed), delivered,
-                          g_pending_callbacks.size());
+                          g_pending_callbacks.size(), q.unexplained, q.last_committed, q.executed, q.dropped);
             }
           }
           rex::thread::Sleep(std::chrono::milliseconds(1));

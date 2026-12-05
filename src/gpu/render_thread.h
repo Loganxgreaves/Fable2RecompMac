@@ -224,6 +224,15 @@ bool RenderThreadActive();
 // resolves publish).
 u64 RenderThreadLastCommitted();
 u64 RenderThreadExecuted();
+// Sequence accounting for the diagnostic line: numbers committed, executed, deliberately dropped, and the
+// unexplained remainder (the freeze).
+struct SequenceGap {
+  u64 unexplained = 0;
+  u64 last_committed = 0;
+  u64 executed = 0;
+  u64 dropped = 0;
+};
+const SequenceGap &RenderThreadGap();
 bool RenderThreadDrained();
 void RenderThreadStop();
 

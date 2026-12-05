@@ -2,6 +2,7 @@
 // Copyright Rien Gupta <rgupta9@scu.edu>
 // BSD 3-Clause
 
+#include "gpu/render_sequence.h"
 #include "gpu/render_thread.h"
 #include "gpu_capture.h"
 #include "gpu/queries.h"
@@ -79,7 +80,7 @@ struct Queue {
   std::unique_ptr<RenderCommand[]> slots;
   alignas(64) std::atomic<u64> head{0};
   alignas(64) std::atomic<u64> tail{0};
-  alignas(64) std::atomic<u64> executed{0};
+  alignas(64) eot::gpu::sequence::Tracker track;
   alignas(64) std::atomic<bool> consumer_sleeping{false};
   std::atomic<bool> producer_sleeping{false};
   std::atomic<u32> producer_waiting{0};  // the game thread is in RenderThreadWait
@@ -88,7 +89,6 @@ struct Queue {
   std::mutex produce_mutex;
   std::mutex cv_mutex;
   std::condition_variable cv_work, cv_space, cv_done;
-  alignas(64) u64 next_seq = 1;
   u64 tail_local = 0;
   u64 tail_published = 0;
   u64 head_cache = 0;
@@ -121,7 +121,7 @@ void PollPause() {
 }
 
 void PublishExecuted(Queue &q, u64 seq) {
-  q.executed.store(seq, std::memory_order_release);
+  q.track.Execute(seq);
   std::lock_guard lock(q.cv_mutex);
   q.cv_done.notify_all();
 }
@@ -256,7 +256,7 @@ void DepthPrerun(VideoState &s, Queue &q, u64 head) {
   // callbacks queued before it reach the game (its command buffer allocator
   // spins on them, and would otherwise wait for this wait).
   if (const u64 before = q.slots[head & kQueueMask].seq; before &&
-      q.executed.load(std::memory_order_acquire) < before - 1)
+      q.track.Executed() < before - 1)
     PublishExecuted(q, before - 1);
   const u64 t0 = PerfNow();
   u64 idx = head + 1, found = 0, last_tail = 0, last_growth = t0;
@@ -528,9 +528,19 @@ void RenderThreadStart() {
 
 bool RenderThreadActive() { return queue().active.load(std::memory_order_acquire); }
 
-u64 RenderThreadLastCommitted() { return queue().next_seq - 1; }
+u64 RenderThreadLastCommitted() { return queue().track.LastCommitted(); }
 
-u64 RenderThreadExecuted() { return queue().executed.load(std::memory_order_acquire); }
+u64 RenderThreadExecuted() { return queue().track.Executed(); }
+
+const SequenceGap &RenderThreadGap() {
+  static thread_local SequenceGap gap;
+  const auto &t = queue().track;
+  gap.unexplained = t.Unexplained();
+  gap.last_committed = t.LastCommitted();
+  gap.executed = t.Executed();
+  gap.dropped = t.Dropped();
+  return gap;
+}
 
 // True when every command submitted has been consumed and the render thread has gone back to sleep. In that
 // state there is no outstanding GPU work, so a caller waiting for a sequence number that the consumer never
@@ -577,13 +587,16 @@ RenderEnqueue::RenderEnqueue() : lock_(queue().produce_mutex) {
     return;
   }
   cmd_ = &q.slots[t & kQueueMask];
-  cmd_->seq = q.next_seq;
+  cmd_->seq = q.track.LastCommitted() + 1;
 }
 
 u64 RenderEnqueue::commit(bool publish) {
   auto &q = queue();
-  const u64 seq = q.next_seq++;
+  const u64 seq = q.track.Commit();
   if (q.stop.load(std::memory_order_acquire)) {
+    // Deliberately consumed without execution. Counted as dropped so it is not mistaken for work the renderer owes
+    // (which is what held a callback forever), and so any remaining gap is a real accounting hole.
+    q.track.Drop(seq);
     committed_ = true;
     return seq;
   }
@@ -609,13 +622,13 @@ void RenderThreadPresentSubmitted() {
 
 void RenderThreadWait(u64 seq) {
   auto &q = queue();
-  if (q.executed.load(std::memory_order_acquire) >= seq)
+  if (q.track.Executed() >= seq)
     return;
   q.producer_waiting.fetch_add(1, std::memory_order_acq_rel);
   {
     std::unique_lock lock(q.cv_mutex);
     q.cv_done.wait(lock, [&] {
-      return q.executed.load(std::memory_order_acquire) >= seq ||
+      return q.track.Executed() >= seq ||
              q.stop.load(std::memory_order_relaxed) || !q.active.load(std::memory_order_relaxed);
     });
   }
