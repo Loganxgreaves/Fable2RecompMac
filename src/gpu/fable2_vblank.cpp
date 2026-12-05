@@ -270,11 +270,18 @@ void StartThread() {
               // The gap is the number of sequence numbers committed and neither executed nor dropped. It was the
               // whole freeze and it used to be invisible; now every periodic report states it. Zero is the only
               // acceptable value at rest.
+              // "In flight" is committed-but-not-yet-executed work, which is normal and reaches hundreds during a
+              // heavy scene (measured 732). The bug is a gap that never returns to zero: numbers consumed by
+              // commands that never run. So the number is reported, and only a gap while the queue is drained is
+              // called what it is.
               const auto &q = eot::gpu::RenderThreadGap();
-              REXLOG_INFO("Fable 2 GPU callbacks: {} queued, {} delivered, {} pending | sequence gap {} "
-                          "(committed {}, executed {}, dropped {})",
+              const bool drained = eot::gpu::RenderThreadDrained();
+              REXLOG_INFO("Fable 2 GPU callbacks: {} queued, {} delivered, {} pending | in flight {} "
+                          "(committed {}, executed {}, dropped {}, drained {}){}",
                           g_callbacks_queued.load(std::memory_order_relaxed), delivered,
-                          g_pending_callbacks.size(), q.unexplained, q.last_committed, q.executed, q.dropped);
+                          g_pending_callbacks.size(), q.unexplained, q.last_committed, q.executed, q.dropped,
+                          drained ? 1 : 0,
+                          (drained && q.unexplained) ? " -- ACCOUNTING HOLE: gap with the queue drained" : "");
             }
           }
           rex::thread::Sleep(std::chrono::milliseconds(1));
