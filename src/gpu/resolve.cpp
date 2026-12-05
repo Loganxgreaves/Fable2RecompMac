@@ -321,6 +321,11 @@ bool CaptureResolve(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_
 
 }
 
+REXCVAR_DEFINE_BOOL(fable2_resolvevis, false, "Fable2",
+                    "Native renderer: log the resolve traffic inventory (top 8 shapes every 240 resolves). It is off by "
+                    "default because the version that printed every distinct shape wrote 882 log lines a second on the "
+                    "render thread, which degraded long sessions");
+
 void ResolveGuest(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_va,
                   u32 dest_point_va, u32 dest_level, u32 clear_color_va, float clear_z) {
   auto &s = state();
@@ -611,7 +616,7 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk) {
     // many resolves there are, what size they are, and whether the source is multisampled or a plain copy. No
     // debug logging needed, which matters because --log_level=debug slows the front end enough that the timed
     // accept sequence misses and the run never reaches gameplay (measured twice).
-    {
+    if (REXCVAR_GET(fable2_resolvevis)) {
       static std::map<std::string, u32> groups;
       static u32 total = 0;
       const u32 sw = surf->width, sh = surf->height;
@@ -633,11 +638,12 @@ static void ReplayResolveImplLocked(VideoState &s, const ResolvePacket &pk) {
         for (const auto &[k, n] : groups)
           ranked.emplace_back(n, k);
         std::sort(ranked.begin(), ranked.end(), std::greater<>());
-        u64 sample_bytes = 0;
-        for (const auto &[n, k] : ranked) {
-          EOT_INFO("[resolvevis] {:5.2f}/frame  {}", static_cast<f64>(n) / (static_cast<f64>(total) / 44.0), k);
-          sample_bytes += 0;
-        }
+        // Top few only. The earlier version printed every distinct shape and produced 882 lines a second (96% of the
+        // whole log), formatted and written on the render thread - which is what made long sessions degrade.
+        const size_t shown = std::min<size_t>(ranked.size(), 8);
+        for (size_t i = 0; i < shown; ++i)
+          EOT_INFO("[resolvevis] {:5.2f}/frame  {}",
+                   static_cast<f64>(ranked[i].first) / (static_cast<f64>(total) / 44.0), ranked[i].second);
         EOT_INFO("[resolvevis] {} resolves in the window, {} distinct shapes", total, ranked.size());
         groups.clear();
         total = 0;

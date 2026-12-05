@@ -7,6 +7,7 @@
 #include <cstring>
 #include <format>
 #include "gpu/surfaces.h"
+#include "gpu/bind_policy.h"
 
 #include <memory>
 
@@ -713,8 +714,8 @@ bool DeriveDepthSingle(VideoState &s, GuestSurface &surf) {
   // Nothing has written this surface since its twin was derived, so the twin already holds this image and the blit
   // would write identical bytes. This is only ever a save, never a change of content: `serial` bumps on every write
   // to the surface, so equality means "the source cannot have changed".
-  if (REXCVAR_GET(fable2_skip_unchanged_depth_derive) && surf.single.valid() &&
-      surf.lastDeriveSerial == surf.serial) {
+  if (REXCVAR_GET(fable2_skip_unchanged_depth_derive) &&
+      derivedepth::ShouldSkip({surf.single.valid(), surf.serial, surf.lastDeriveSerial})) {
     ++s.perf.depth_derive_skipped;
     return true;
   }

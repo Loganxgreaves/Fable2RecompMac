@@ -68,6 +68,9 @@ struct CachedIndexRange {
   bool is32 = false;
   plume::RenderPrimitiveTopology topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
   u64 lastUseFrame = 0;
+  // The host address of this range inside the index pool, so the indices can be read back and copied into a merged
+  // draw. Valid for as long as the entry exists: a recycled chunk takes its cache entries with it.
+  const u8 *cpu = nullptr;
 };
 
 struct TargetWords {

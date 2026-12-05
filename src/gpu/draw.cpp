@@ -3,6 +3,9 @@
 // BSD 3-Clause
 
 #include "gpu/draw.h"
+#include "gpu/bind_policy.h"
+#include "gpu/zpass_policy.h"
+#include "gpu/draw_merge_policy.h"
 #include "gpu/lockwatch.h"
 #include "gpu/queries.h"
 
@@ -126,6 +129,13 @@ REXCVAR_DEFINE_BOOL(fable2_debug_dump_fur, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_debug_hero_composite, false, "Fable2",
                     "Debug: log the draws into 512x512 colour targets and the resolves into the hero/dog "
                     "composite textures (placement of the coat)");
+REXCVAR_DEFINE_BOOL(fable2_merge_probe, false, "Fable2",
+                    "Native renderer: measure (do not perform) draw merges, counting why adjacent draws "
+                    "could not be combined. Costs about 1 ms a frame");
+REXCVAR_DEFINE_BOOL(fable2_sort_by_textures, false, "Fable2",
+                    "Native renderer: include the texture set in the draw sort key, so draws needing the same textures end up adjacent and can be merged");
+REXCVAR_DEFINE_BOOL(fable2_bind_fastpath_log, false, "Fable2",
+                    "Native renderer: log why each bind fast-path decision went the way it did");
 REXCVAR_DEFINE_BOOL(fable2_bind_fastpath, false, "Fable2",
                     "Native renderer: reuse the previous draw's texture binding when the set is identical "
                     "(skips the per-slot probe, which costs 12.57 ms/frame at 3151 draws)");
@@ -201,8 +211,12 @@ REXCVAR_DEFINE_BOOL(fable2_zpass_depth_only, true, "Fable2",
                     "shaders unless they can drop pixels");
 REXCVAR_DEFINE_BOOL(fable2_zpass_restore_depth, true, "Fable2",
                     "Native renderer: the scene depth is put back after the emulated Z pass's early resolve");
-REXCVAR_DEFINE_BOOL(fable2_zpass_emulation, true, "Fable2",
-                    "Native renderer: emulate the Xbox 360 Z pass, so the screen shadow mask reads this frame's depth");
+REXCVAR_DEFINE_BOOL(fable2_zpass_emulation, false, "Fable2",
+                    "Native renderer: emulate the Xbox 360 Z pass, so the screen shadow mask reads this frame's "
+                    "depth. Off since 2026-12-05: the emulation replays ~800 scene draws a frame depth-only "
+                    "(a quarter of all draws). ABAB, 3 pairs: GPU 24.76 -> 18.70 ms, p50 24.85 -> 20.11 ms. The "
+                    "cost is that the mask reads last frame's depth (16 ms of lag on a screen-space occlusion "
+                    "term); the picture was judged fine with it off");
 REXCVAR_DEFINE_STRING(fable2_zpass_trigger_ps, "383793fa8d5a0716", "Fable2",
                       "Native renderer: pixel shaders whose draw starts the emulated Z pass");
 REXCVAR_DEFINE_BOOL(fable2_shadow_bias_in_vs, true, "Fable2",
@@ -1419,6 +1433,16 @@ u64 DrawSortKey(const DrawPacket &pk, u32 *depth_func) {
   for (u32 off : kRegs)
     mix(dev.U32(off));
   mix(dev.U32(dev::kStencilRefMask));
+  // The texture set too. Measured 2026-12-05: of 1197 adjacent draw pairs, 473 were refused a merge *only* because
+  // their bindings differed - the single largest blocker. Mixing the header addresses into the key lets the sort put
+  // draws with the same textures next to each other. It cannot break ordering: a key component can only make two
+  // draws look *less* alike, which shortens runs and leaves more draws where they were.
+  if (REXCVAR_GET(fable2_sort_by_textures)) {
+    for (u32 slot = 0; slot < 16; ++slot)
+      if (pk.texHeaderMask & (1u << slot))
+        for (u32 w = 0; w < 6; ++w)
+          mix(pk.texHeaders[slot][w]);
+  }
   return h ? h : 1;
 }
 
@@ -1976,6 +2000,7 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
   CachedIndexRange r;
   r.buffer = buffer;
   r.offset = offset;
+  r.cpu = cpu;
   r.count = static_cast<u32>(idx.size());
   r.lo = lo;
   r.hi = hi;
@@ -2044,6 +2069,7 @@ const CachedIndexRange *GetCachedGridIndices(VideoState &s, u32 segments, u32 pa
   CachedIndexRange r;
   r.buffer = buffer;
   r.offset = offset;
+  r.cpu = cpu;
   r.count = static_cast<u32>(count);
   r.lo = 0;
   r.hi = hi;
@@ -2492,18 +2518,30 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
   // frame, a resolve-owned mirror, a queued alias copy), because those must go through the slow path's checks.
   if (REXCVAR_GET(fable2_bind_fastpath)) {
     auto &bc = s.bind_cache;
-    bool same = bc.valid && bc.mask == texture_mask && bc.generation == generation &&
-                bc.sampler_policy == sampler_policy;
-    for (u32 slot = 0; same && slot < 16; ++slot) {
-      if (!(texture_mask & (1u << slot)))
-        continue;
-      const u32 va = dev.U32(dev::kTextureObject0 + 4 * slot);
+    bindpolicy::Previous prev;
+    prev.valid = bc.valid;
+    prev.mask = bc.mask;
+    prev.samplerPolicy = bc.sampler_policy;
+    prev.generation = bc.generation;
+    bindpolicy::Now now;
+    now.mask = texture_mask;
+    now.samplerPolicy = sampler_policy;
+    now.generation = generation;
+    for (u32 slot = 0; slot < 16; ++slot) {
       GuestTexture *gt = bc.textures[slot];
-      if (va != bc.tex_vas[slot] || !gt || !gt->host.texture || gt->aliasPending || gt->lastResolve ||
-          gt->resolveOwned || gt->format == xe::TextureFormat::k_8)
-        same = false;
+      prev.slots[slot].va = bc.tex_vas[slot];
+      prev.slots[slot].resident = gt != nullptr;
+      now.slots[slot].va = dev.U32(dev::kTextureObject0 + 4 * slot);
+      now.slots[slot].resident = gt != nullptr && gt->host.texture != nullptr;
+      now.slots[slot].mayChangeContents = gt != nullptr && gt->format == xe::TextureFormat::k_8;
+      now.slots[slot].aliasPending = gt != nullptr && gt->aliasPending;
+      now.slots[slot].resolveOwned = gt != nullptr && gt->resolveOwned;
+      now.slots[slot].lastResolve = gt != nullptr && gt->lastResolve;
     }
-    if (same) {
+    const bindpolicy::Decision decision = bindpolicy::Decide(prev, now);
+    if (REXCVAR_GET(fable2_bind_fastpath_log))
+      EOT_INFO("[bindfast] {} reason {}", decision.Reuses() ? "reuse" : "probe", static_cast<int>(decision.reason));
+    if (decision.Reuses()) {
       for (u32 slot = 0; slot < 16; ++slot) {
         if (!(texture_mask & (1u << slot)))
           continue;
@@ -4997,6 +5035,82 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     if (REXCVAR_GET(fable2_debug_query_boxes_twice) && vs->hash == 0x8f1c881c15849337ull)
       cmd->drawInstanced(pk.vertexCount, 1, static_cast<u32>(pk.host_base_vertex), 0);
   }
+
+  // Measure-only: would this draw merge with the one issued just before it? Nothing here changes what is drawn.
+  // Off by default: it hashes both uploaded constant blocks per draw (~1 ms a frame), and a measurement should not
+  // be paid for while playing.
+  if (REXCVAR_GET(fable2_merge_probe)) {
+    drawmerge::Draw cur;
+    cur.pipelineKey = reinterpret_cast<u64>(pipeline);
+    cur.targetKey = reinterpret_cast<u64>(s.bound_framebuffer);
+    u64 bindings = 0x9E3779B97F4A7C15ull;  // the bound texture set is the identity that matters
+    for (u32 i = 0; i < 16; ++i)
+      bindings = bindings * 1099511628211ull + reinterpret_cast<u64>(s.draw_bound_textures[i]);
+    cur.bindingKey = bindings;
+    cur.topology = 4;
+    // Only draws whose indices the port can read on the CPU can be copied into a merged range: those are the
+    // UploadAlloc ones (it wrote them), not the guest's index buffer (which lives in a pool buffer with no host
+    // pointer here). This is the implementable ceiling, not the theoretical one.
+    cur.indexed = (pk.hasCached && pk.cached.cpu != nullptr) ||
+                  (pk.index_alloc && pk.index_alloc.cpu != nullptr);
+    if (pk.hasCached) {
+      cur.indexFormat = pk.cached.is32 ? 1u : 0u;
+      cur.indexBuffer = reinterpret_cast<u64>(pk.cached.buffer);
+      cur.indexOffsetBytes = pk.cached.offset;
+    } else {
+      cur.indexFormat = 1;
+      cur.indexBuffer = reinterpret_cast<u64>(pk.index_alloc.buffer);
+      cur.indexOffsetBytes = pk.index_alloc.offset;
+    }
+    cur.indexCount = pk.index_count;
+    cur.baseVertex = pk.host_base_vertex;
+    cur.tesselated = pk.tess_segments != 0;
+    // Merging needs the constants to match too: they carry the draw's own transforms, so two draws with the same
+    // pipeline and textures but different constants are different geometry, not a batch.
+    // The per-draw transforms are the uploaded constant blocks, not SharedConstants (which holds only fixed state).
+    u64 constKey = XXH3_64bits(&sc, sizeof(sc));
+    if (pk.vs_consts && pk.vs_consts.cpu)
+      constKey = constKey * 1099511628211ull + XXH3_64bits(pk.vs_consts.cpu, static_cast<size_t>(pk.vs_consts.size));
+    if (pk.ps_consts && pk.ps_consts.cpu)
+      constKey = constKey * 1099511628211ull + XXH3_64bits(pk.ps_consts.cpu, static_cast<size_t>(pk.ps_consts.size));
+    cur.constantsKey = constKey;
+    auto &mp = s.merge_probe;
+    if (mp.valid) {
+      drawmerge::Draw prev;
+      prev.pipelineKey = mp.pipeline;
+      prev.targetKey = mp.target;
+      prev.bindingKey = mp.bindings;
+      prev.topology = 4;
+      prev.indexed = mp.indexed;
+      prev.indexFormat = mp.indexFormat;
+      prev.indexBuffer = mp.indexBuffer;
+      prev.indexOffsetBytes = mp.indexOffset;
+      prev.indexCount = mp.indexCount;
+      prev.baseVertex = mp.baseVertex;
+      prev.tesselated = cur.tesselated;
+      prev.constantsKey = mp.constHash;
+      ++s.perf.merge_pairs;
+      const drawmerge::Decision md =
+          drawmerge::Decide(prev, cur, drawmerge::Limits{}, 0, drawmerge::Mode::Rebuild);
+      if (md.Merges()) {
+        ++s.perf.merge_would;
+        s.perf.merge_draws_folded++;
+      } else if (static_cast<u32>(md.reason) < 16) {
+        ++s.perf.merge_reason[static_cast<u32>(md.reason)];
+      }
+    }
+    mp.valid = true;
+    mp.pipeline = cur.pipelineKey;
+    mp.target = cur.targetKey;
+    mp.bindings = cur.bindingKey;
+    mp.indexed = cur.indexed;
+    mp.indexFormat = cur.indexFormat;
+    mp.indexBuffer = cur.indexBuffer;
+    mp.indexOffset = cur.indexOffsetBytes;
+    mp.indexCount = cur.indexCount;
+    mp.baseVertex = cur.baseVertex;
+    mp.constHash = cur.constantsKey;
+  }
   lap(s.perf.record_ms);
   if (Settings::DiagFrame() > 0 && s.guest_frames + 1 == static_cast<u64>(Settings::DiagFrame()) && ProbeArmed())
     ProbeAfterDrawLocked(s, targets.colorCount ? targets.colorImage[0] : nullptr, targets.depthImage,
@@ -5622,34 +5736,32 @@ bool DepthPrerunTrigger(const DrawPacket &pk) {
 // in it, or their bodies get the mask of what stands behind them (see-through
 // Rose in the light). The fable2_zpass_skip_* switches are for debugging.
 bool DepthPrerunIncludes(const DrawPacket &pk) {
-  if (pk.rectList || !pk.vs)
-    return false;
-  if (REXCVAR_GET(fable2_zpass_skip_tess) && pk.tess_segments)
-    return false;
-  if (const std::string &skip = REXCVAR_GET(fable2_zpass_skip_vs);
-      !skip.empty() && skip.find(std::format("{:016x}", pk.vs->hash)) != std::string::npos)
-    return false;
   DeviceView dev = Device(pk.device_va);
   dev.snapshot = pk.window.image;
   dev.snapshotSize = kDeviceSnapshotBytes;
   dev.pages = DeviceWindow::PageTable();
   const u32 dc = dev.U32(dev::kDepthControl), cc = dev.U32(dev::kColorControl);
-  if ((dc & 6) != 6)  // depth test and depth write
-    return false;
-  const u32 func = (dc >> 4) & 7;
-  if (func != 3 && func != 6 && func != 7)  // LEQUAL, GEQUAL, ALWAYS
-    return false;
-  if (REXCVAR_GET(fable2_zpass_skip_a2c) && (cc & (1u << 4)))
-    return false;
-  if (REXCVAR_GET(fable2_zpass_skip_alpha_test) && (cc & (1u << 3)) && (cc & 7) != 7)
-    return false;
-  if (REXCVAR_GET(fable2_zpass_skip_stencil_test) && (dc & 1)) {
-    const u32 front = (dc >> 8) & 7, back = (dc >> 20) & 7;
-    const bool two_sided = (dc & (1u << 7)) != 0;
-    if (front != 7 || (two_sided && back != 7))  // anything but ALWAYS rejects pixels
-      return false;
-  }
-  return true;
+  zpass::Draw d;
+  d.hasRectList = pk.rectList;
+  d.hasVertexShader = pk.vs != nullptr;
+  d.depthTest = (dc & 2) != 0;
+  d.depthWrite = (dc & 4) != 0;
+  d.func = static_cast<zpass::DepthFunc>((dc >> 4) & 7);  // Less..Always in the guest's order
+  d.tesselated = pk.tess_segments != 0;
+  d.alphaToCoverage = (cc & (1u << 4)) != 0;
+  d.alphaTest = (cc & (1u << 3)) != 0 && (cc & 7) != 7;
+  d.stencilTest = (dc & 1) != 0;
+  d.stencilFrontAlways = ((dc >> 8) & 7) == 7;
+  d.stencilTwoSided = (dc & (1u << 7)) != 0;
+  d.stencilBackAlways = ((dc >> 20) & 7) == 7;
+  d.skipIfTesselated = REXCVAR_GET(fable2_zpass_skip_tess);
+  d.skipAlphaToCoverage = REXCVAR_GET(fable2_zpass_skip_a2c);
+  d.skipAlphaTest = REXCVAR_GET(fable2_zpass_skip_alpha_test);
+  d.skipStencilTest = REXCVAR_GET(fable2_zpass_skip_stencil_test);
+  if (const std::string &skip = REXCVAR_GET(fable2_zpass_skip_vs);
+      !skip.empty() && pk.vs && skip.find(std::format("{:016x}", pk.vs->hash)) != std::string::npos)
+    d.shaderOnSkipList = true;
+  return zpass::Decide(d).Includes();
 }
 
 // Debug (black holes): "first,count" limits the emulated Z pass to those of its
@@ -5668,21 +5780,24 @@ bool DepthPrerunDebugKeeps(u32 index, const DrawPacket &pk) {
 }
 
 bool DepthPrerunFeeds(const DrawPacket &trigger, const ResolvePacket &r) {
-  if (!r.hasDestFetch || !r.srcVa || !trigger.ps)
-    return false;
-  // Only a depth resolve, and only into a texture the trigger's pixel shader
-  // reads: the other slots keep stale pooled headers, which can name e.g. the
-  // dog's coat composite (run early, it was read back black).
-  const u32 format = StorageFormat(r.destFetch[1] & 0x3F);
-  if (format != static_cast<u32>(xe::TextureFormat::k_24_8) &&
-      format != static_cast<u32>(xe::TextureFormat::k_24_8_FLOAT))
-    return false;
-  const u32 key = RenderTargetKey(r.destFetch);
-  const u32 used = trigger.ps->textureFetchMask & trigger.texHeaderMask & 0xFFFFu;
-  for (u32 slot = 0; slot < 16; ++slot)
-    if ((used & (1u << slot)) && RenderTargetKey(trigger.texHeaders[slot]) == key)
-      return true;
-  return false;
+  // Only a depth resolve, and only into a texture the trigger's pixel shader reads: the other slots keep stale pooled
+  // headers, which can name e.g. the dog's coat composite (run early, it was read back black).
+  zpass::Trigger t;
+  t.hasPixelShader = trigger.ps != nullptr;
+  if (trigger.ps) {
+    t.textureFetchMask = trigger.ps->textureFetchMask;
+    t.texHeaderMask = trigger.texHeaderMask;
+    for (u32 slot = 0; slot < 16; ++slot)
+      t.slotKeys[slot] = RenderTargetKey(trigger.texHeaders[slot]);
+  }
+  zpass::Resolve rr;
+  rr.hasDestFetch = r.hasDestFetch;
+  rr.hasSource = r.srcVa != 0;
+  rr.destFormat = StorageFormat(r.destFetch[1] & 0x3F);
+  rr.destKey = rr.hasDestFetch ? RenderTargetKey(r.destFetch) : 0;
+  const zpass::DepthFormats formats{static_cast<u32>(xe::TextureFormat::k_24_8),
+                                    static_cast<u32>(xe::TextureFormat::k_24_8_FLOAT)};
+  return zpass::Feeds(t, rr, formats).Includes();
 }
 
 

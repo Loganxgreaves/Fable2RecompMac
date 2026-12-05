@@ -19,6 +19,10 @@ set(FABLE2_TEST_SOURCES
   section4_frame_timeline.cpp
   section5_lock_wait.cpp
   section6_resolve_fold.cpp
+  section7_bind_policy.cpp
+  section8_zpass.cpp
+  section9_zpass_scan.cpp
+  section10_draw_merge.cpp
 )
 
 add_executable(fable2_tests ${FABLE2_TEST_SOURCES})

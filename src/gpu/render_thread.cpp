@@ -6,6 +6,7 @@
 #include "gpu/lockwatch.h"
 #include "gpu/fable2_timeline.h"
 #include "gpu/render_thread.h"
+#include "gpu/zpass_scan.h"
 #include "gpu_capture.h"
 #include "gpu/queries.h"
 
@@ -267,52 +268,59 @@ void DepthPrerun(VideoState &s, Queue &q, u64 head) {
     PublishExecuted(q, before - 1);
   const u64 t0 = PerfNow();
   u64 idx = head + 1, found = 0, last_tail = 0, last_growth = t0;
-  const char *why = nullptr;
+  const zpass::Limits limits{static_cast<u32>(kQueueSlots), 16, 1.0, 30.0};
+  zpass::State st;
+  st.head = static_cast<u32>(head);
+  zpass::GiveUp why = zpass::GiveUp::None;
+  bool stop = false;
   for (;;) {
     const u64 tail = q.tail.load(std::memory_order_acquire);
     if (tail != last_tail) {
       last_tail = tail;
       last_growth = PerfNow();
     }
+    st.foundCommand = false;
+    st.sawFrameEnd = false;
     for (; idx < tail; ++idx) {
       const RenderCommand &c = q.slots[idx & kQueueMask];
+      st.idx = static_cast<u32>(idx);
       if (c.type == RenderCommandType::Present) {
-        why = "frame ended first";
+        st.sawFrameEnd = true;
         break;
       }
       if (c.type == RenderCommandType::Resolve && DepthPrerunFeeds(trigger, c.resolve)) {
-        found = idx;
+        st.foundCommand = true;
         break;
       }
     }
-    if (found || why)
-      break;
-    if (idx - head >= kQueueSlots - 16) {
-      why = "scene larger than the queue";
-      break;
-    }
-    if (q.producer_sleeping.load(std::memory_order_acquire) ||
-        q.producer_waiting.load(std::memory_order_acquire)) {
-      why = "game thread waiting";
-      break;
-    }
-    // The game stopped producing: it is waiting for us (a GPU callback, a
-    // resource), so this frame keeps last frame's depth instead.
-    if (static_cast<f64>(PerfNow() - last_growth) * PerfMsPerTick() > 1.0) {
-      why = "game thread stalled";
+    st.idx = static_cast<u32>(idx);
+    st.producerSleeping = q.producer_sleeping.load(std::memory_order_acquire);
+    st.producerWaiting = q.producer_waiting.load(std::memory_order_acquire);
+    st.stopped = q.stop.load(std::memory_order_relaxed);
+    // The game stopped producing: it is waiting for us (a GPU callback, a resource), so this frame keeps last frame's
+    // depth instead. All of the give-ups are decided in one place so they can be tested.
+    st.sinceGrowthMs = static_cast<f64>(PerfNow() - last_growth) * PerfMsPerTick();
+    st.sinceStartMs = static_cast<f64>(PerfNow() - t0) * PerfMsPerTick();
+    const zpass::Decision d = zpass::Decide(st, limits);
+    if (d.Found()) {
+      found = idx;
       break;
     }
-    if (static_cast<f64>(PerfNow() - t0) * PerfMsPerTick() > 30.0) {
-      why = "timed out";
+    if (d.GaveUp()) {
+      why = d.reason;
       break;
     }
-    if (q.stop.load(std::memory_order_relaxed))
-      return;
+    if (d.outcome == zpass::Outcome::Stop) {
+      stop = true;
+      break;
+    }
     PollPause();
   }
+  if (stop)
+    return;
   if (!found) {
     if (failures++ % 200 < 4)
-      EOT_INFO("[zpass] skipped ({}): {} commands looked at (skips {}, runs {})", why ? why : "?", idx - head,
+      EOT_INFO("[zpass] skipped ({}): {} commands looked at (skips {}, runs {})", zpass::Text(why), idx - head,
                failures, runs);
     return;
   }

@@ -107,6 +107,9 @@ struct PerfCounters {
   u32 resolve_noops = 0;
   u32 texture_bind_fastpath = 0;  // binds served from the previous draw's binding
   u32 depth_derive_skipped = 0;   // depth twins not re-derived because the surface had not changed
+  // Measure-only: how many adjacent draws the merge policy would combine. No behaviour depends on these.
+  u32 merge_pairs = 0, merge_would = 0, merge_draws_folded = 0;
+  u32 merge_reason[16] = {};  // why the policy refused, by Reason value
   u32 resolve_folded = 0;  // resolves the pass did itself (fable2_fold_resolves) instead of a separate pass
   u32 resolve_refreshes = 0;
   u32 alias_deferred = 0;
@@ -408,6 +411,15 @@ struct VideoState {
     u32 sampler[16] = {}, sampler_point[16] = {}, sampler_linear[16] = {};
     float host_scale[16] = {};
   } bind_cache;
+  // Measure-only: the previous draw's merge identity, so the merge policy can be measured without acting on it.
+  struct MergeProbe {
+    bool valid = false;
+    u64 pipeline = 0, target = 0, bindings = 0;
+    u64 indexBuffer = 0, indexOffset = 0;
+    u32 indexCount = 0, indexFormat = 0, baseVertex = 0;
+    bool indexed = false;
+    u64 constHash = 0;  // the shared constants, which carry each draw's own transforms
+  } merge_probe;
   std::unordered_map<u64, std::unique_ptr<GuestSurface>> surfaces;
   struct SurfaceWorkStats {
     bool isDepth = false;
