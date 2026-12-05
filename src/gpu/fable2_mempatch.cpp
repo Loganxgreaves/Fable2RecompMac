@@ -28,6 +28,7 @@
 #include <rex/logging.h>
 
 #include "core/logging.h"
+#include "heap.h"
 #include <rex/types.h>
 #include "gpu/mempatch.h"
 
@@ -74,48 +75,34 @@ void Fable2MemoryPatchStart() {
       }
       auto *runtime = rex::Runtime::instance();
       auto *mem = rex::system::kernel_memory();
-      if (!runtime || !mem || !runtime->virtual_membase()) {
+      if (!runtime || !mem || !mem->virtual_membase()) {
         EOT_WARN("[patch] guest memory is not available yet");
         continue;
       }
-      auto *base = runtime->virtual_membase();
+      auto *base = mem->virtual_membase();   // host pointer for guest address 0
       const u32 needle = Swap32(search);
       const u32 replacement = Swap32(write);
       const i32 limit = REXCVAR_GET(fable2_patch_limit);
 
-      // Walk the page table instead of the flat 512 MB: reading unmapped guest pages faults, and the first
-      // version of this scanned the whole range raw, producing 4.6 million access-violation lines and no
-      // result. Only committed, readable regions are touched here.
-      std::vector<u32> hits;
-      u64 scanned = 0;
-      for (u32 addr = 0; addr < 0x20000000u;) {
-        auto *heap = mem->LookupHeap(addr);
-        rex::memory::HeapAllocationInfo info{};
-        if (!heap || !heap->QueryRegionInfo(addr, &info) || info.region_size == 0) {
-          addr += 0x10000u;
-          continue;
-        }
-        const bool readable = info.state == rex::memory::kMemoryAllocationCommit &&
-                              (info.protect & rex::memory::kMemoryProtectRead) != 0;
-        if (!readable) {
-          addr += info.region_size;
-          continue;
-        }
-        const u32 span = info.region_size;
-        for (u32 off = 0; off + 4 <= span; off += 4) {
-          u32 value;
-          std::memcpy(&value, base + addr + off, 4);
-          if (value == needle) {
-            hits.push_back(addr + off);
-            if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
-              break;
-          }
-        }
-        scanned += span;
-        addr += span;
-        if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
-          break;
+      // Scan the guest's native heap arena: everything the game allocates with the guest CRT malloc lives
+      // there, it is guaranteed mapped, and it is 256 MB rather than the 512 MB of guest RAM with holes in
+      // it. A flat walk of guest RAM faulted 4.6 million times; the page-table walk found no regions at all.
+      u32 arena_base = 0, arena_end = 0;
+      if (!lh::NativeHeapArena(&arena_base, &arena_end)) {
+        EOT_WARN("[patch] native heap arena is not up yet");
+        continue;
       }
+      std::vector<u32> hits;
+      for (u32 addr = arena_base; addr + 4 <= arena_end; addr += 4) {
+        u32 value;
+        std::memcpy(&value, base + addr, 4);
+        if (value == needle) {
+          hits.push_back(addr);
+          if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
+            break;
+        }
+      }
+      const u64 scanned = arena_end - arena_base;
       EOT_INFO("[patch] {} match(es) for {} (0x{:08X}) in {} MB of committed guest RAM", hits.size(),
                search, static_cast<u32>(search), scanned / (1024 * 1024));
       size_t written = 0;

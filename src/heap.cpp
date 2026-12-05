@@ -99,6 +99,14 @@ REX_HOOK(rex_lhHeapRealloc, lhHeapRealloc_entry)
 
 namespace lh {
 
+bool NativeHeapArena(uint32_t* base, uint32_t* end) {
+    if (g_arena_base == 0 || g_arena_end <= g_arena_base)
+        return false;
+    if (base) *base = g_arena_base;
+    if (end) *end = g_arena_end;
+    return true;
+}
+
 bool InitNativeHeap() {
     auto* mem = rex::system::kernel_memory();
     if (!mem) {

@@ -20,4 +20,9 @@ namespace lh {
 // Must be called after rex::Runtime::Setup() and before game module launch.
 bool InitNativeHeap();
 
+// The guest's native heap arena (guest addresses). Everything the game allocates with the guest CRT malloc
+// lives in here, so it is the one region worth scanning for a value like the player's gold, and it is
+// guaranteed mapped - unlike a flat walk of guest RAM, which faults on the gaps.
+bool NativeHeapArena(uint32_t* base, uint32_t* end);
+
 }  // namespace lh
