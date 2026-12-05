@@ -632,6 +632,26 @@ bool ResolveHostToSingle(VideoState &s, GuestSurface &surf) {
   surf.perfTransfers++;
   s.perf.surface_transfers++;
   surf.resolvedSinceDraw = true;
+  // A 1x source with a 1x destination is a plain copy: no samples to reduce. Doing it through
+  // MetalCommandList::resolveTexture opens a whole render pass (load action + MultisampleResolve store action)
+  // whose only work is the copy, and that pass is one of the zero-draw full-screen passes that dominate the frame
+  // outdoors (208 passes/frame in the night street). A blit writes exactly the same bytes, so this cannot change
+  // the picture; it removes an encoder.
+  const bool plain_copy = surf.host.sampleCount == 1 && surf.single.sampleCount == 1 &&
+                          surf.host.format == surf.single.format &&
+                          surf.host.width == surf.single.width && surf.host.height == surf.single.height;
+  if (plain_copy) {
+    const HostTextureTransition transitions[] = {
+        {&surf.host, plume::RenderTextureLayout::COPY_SOURCE},
+        {&surf.single, plume::RenderTextureLayout::COPY_DEST}};
+    TransitionManyLocked(s, transitions, 2);
+    EOT_GPU_ZONE("copy twin (blit)");
+    cmd->copyTextureRegion(
+        plume::RenderTextureCopyLocation::Subresource(surf.single.texture.get(), 0, 0),
+        plume::RenderTextureCopyLocation::Subresource(surf.host.texture.get(), 0, 0), 0, 0, 0, nullptr);
+    surf.single.needsClear = false;
+    return true;
+  }
   const HostTextureTransition transitions[] = {
       {&surf.host, plume::RenderTextureLayout::RESOLVE_SOURCE},
       {&surf.single, plume::RenderTextureLayout::RESOLVE_DEST}};
