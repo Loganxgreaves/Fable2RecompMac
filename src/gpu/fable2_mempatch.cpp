@@ -51,6 +51,8 @@ REXCVAR_DEFINE_INT32(fable2_poke_value, 0, "Fable2", "32-bit value to write at f
 REXCVAR_DEFINE_INT32(fable2_poke_apply, 0, "Fable2", "Bump to write fable2_poke_value at fable2_poke_addr");
 
 REXCVAR_DEFINE_INT32(fable2_diff_snapshot, 0, "Fable2", "Bump to capture the heap for a later diff");
+REXCVAR_DEFINE_INT32(fable2_probe_apply, 0, "Fable2",
+                     "Bump to log the guest memory layout: which heaps exist, their regions and protection");
 REXCVAR_DEFINE_INT32(fable2_diff_delta, 0, "Fable2",
                      "With fable2_diff_report: only report addresses that dropped by exactly this much "
                      "(0 = any drop up to 100000)");
@@ -86,8 +88,9 @@ void Fable2MemoryPatchStart() {
         auto *b0 = mem0 ? mem0->virtual_membase() : nullptr;
         if (b0 && at) {
           std::string hex;
-          for (int i = 0; i < 48; ++i)
-            hex += std::format("{:02x}", static_cast<u8>(b0[at + i]));
+          const u8 *host = mem0->TranslateVirtual<const u8 *>(at);
+          for (int i = 0; i < 48 && host; ++i)
+            hex += std::format("{:02x}", static_cast<u8>(host[i]));
           EOT_WARN("[patch] peek {:#010x}: {}", at, hex);
           for (int i = 0; i + 4 <= 48; i += 4) {
             u32 v;
@@ -109,10 +112,13 @@ void Fable2MemoryPatchStart() {
         auto *mem0 = rex::system::kernel_memory();
         auto *b0 = mem0 ? mem0->virtual_membase() : nullptr;
         if (b0 && at) {
-          u32 before;
-          std::memcpy(&before, b0 + at, 4);
-          const u32 stored = Swap32(value);
-          std::memcpy(b0 + at, &stored, 4);
+          u8 *host = mem0->TranslateVirtual<u8 *>(at);
+          u32 before{};
+          if (host) {
+            std::memcpy(&before, host, 4);
+            const u32 stored = Swap32(value);
+            std::memcpy(host, &stored, 4);
+          }
           EOT_WARN("[patch] poke {:#010x}: {} -> {}", at, Swap32(before), value);
         } else {
           EOT_WARN("[patch] poke: guest memory not ready");
@@ -128,7 +134,7 @@ void Fable2MemoryPatchStart() {
         u32 arena_base = 0, arena_end = 0;
         auto *mem0 = rex::system::kernel_memory();
         if (mem0 && lh::NativeHeapArena(&arena_base, &arena_end)) {
-          auto *b0 = mem0->virtual_membase();
+          auto *b0 = mem0->virtual_membase();  // physical view; virtual heaps need TranslateVirtual
           g_snapshot.assign(b0 + arena_base, b0 + arena_end);
           EOT_WARN("[patch] snapshot taken: {} MB of heap at {:#x}-{:#x}", g_snapshot.size() / (1024 * 1024),
                    arena_base, arena_end);
@@ -145,7 +151,7 @@ void Fable2MemoryPatchStart() {
         if (!mem0 || g_snapshot.empty() || !lh::NativeHeapArena(&arena_base, &arena_end)) {
           EOT_WARN("[patch] diff: take a snapshot first");
         } else {
-          auto *b0 = mem0->virtual_membase();
+          auto *b0 = mem0->virtual_membase();  // physical view; virtual heaps need TranslateVirtual
           u32 reported = 0;
           for (size_t off = 0; off + 4 <= g_snapshot.size() && reported < 40; off += 4) {
             u32 before, after;
@@ -167,6 +173,44 @@ void Fable2MemoryPatchStart() {
         }
       }
 
+      // Layout probe: the scan only ever covered the CRT heap, because that is the one arena whose bounds the
+      // port knows. Everything else in guest RAM has to come from the heap objects, and this says what they
+      // look like before any code relies on it.
+      static i32 seen_probe = REXCVAR_GET(fable2_probe_apply);
+      const i32 probe = REXCVAR_GET(fable2_probe_apply);
+      if (probe != seen_probe) {
+        seen_probe = probe;
+        auto *mem0 = rex::system::kernel_memory();
+        if (!mem0) {
+          EOT_WARN("[patch] probe: memory not ready");
+        } else {
+          EOT_WARN("[patch] probe: membase {}", static_cast<const void *>(mem0->virtual_membase()));
+          for (u32 addr = 0x0; addr < 0x40000000u;) {
+            auto *heap = mem0->LookupHeap(addr);
+            if (!heap) { addr += 0x10000u; continue; }
+            rex::memory::HeapAllocationInfo info{};
+            if (!heap->QueryRegionInfo(addr, &info) || info.region_size == 0) { addr += 0x10000u; continue; }
+            const bool committed = (info.state & 2) != 0 && (info.protect & 1) != 0;
+            if (committed && info.region_size >= 0x10000)
+              EOT_WARN("[patch] region {:#010x} size {:>10} state {} protect {} [readable]", addr,
+                       info.region_size, info.state, info.protect);
+            addr += info.region_size;
+          }
+          for (u32 addr : {0x40000000u, 0x50000000u, 0x60000000u}) {
+            auto *heap = mem0->LookupHeap(addr);
+            if (!heap) {
+              EOT_WARN("[patch] probe {:#010x}: no heap", addr);
+              continue;
+            }
+            rex::memory::HeapAllocationInfo info{};
+            const bool ok = heap->QueryRegionInfo(addr, &info);
+            EOT_WARN("[patch] probe {:#010x}: heap {} region-ok {} base {:#x} size {} state {} protect {}",
+                     addr, static_cast<const void *>(heap), ok, info.base_address, info.region_size,
+                     info.state, info.protect);
+          }
+        }
+      }
+
       const i32 trigger = REXCVAR_GET(fable2_patch_apply);
       if (trigger == seen_trigger)
         continue;
@@ -185,7 +229,12 @@ void Fable2MemoryPatchStart() {
         EOT_WARN("[patch] guest memory is not available yet");
         continue;
       }
-      auto *base = mem->virtual_membase();   // host pointer for guest address 0
+      // NOT membase + address: the virtual heap is addressed through TranslateVirtual, and using the raw
+      // membase silently read an unrelated region - which is why every earlier scan found nothing.
+      auto translate = [mem](u32 guest) {
+        return mem->TranslateVirtual<const u8 *>(guest);
+      };
+      auto *base = mem->virtual_membase();
       const u32 needle = Swap32(search);
       const u32 replacement = Swap32(write);
       const i32 limit = REXCVAR_GET(fable2_patch_limit);
@@ -201,7 +250,9 @@ void Fable2MemoryPatchStart() {
       std::vector<u32> hits;
       for (u32 addr = arena_base; addr + 4 <= arena_end; addr += 4) {
         u32 value;
-        std::memcpy(&value, base + addr, 4);
+        const u8 *host = translate(addr);
+        if (!host) continue;
+        std::memcpy(&value, host, 4);
         if (value == needle) {
           hits.push_back(addr);
           if (limit > 0 && static_cast<i32>(hits.size()) >= limit)
@@ -214,10 +265,12 @@ void Fable2MemoryPatchStart() {
       size_t written = 0;
       for (u32 addr : hits) {
         u32 before;
-        std::memcpy(&before, base + addr, 4);
+        const u8 *host = translate(addr);
+        if (!host) continue;
+        std::memcpy(&before, host, 4);
         if (before != needle)
           continue;
-        std::memcpy(base + addr, &replacement, 4);
+        std::memcpy(const_cast<u8 *>(host), &replacement, 4);
         ++written;
         if (written <= 12)
           EOT_INFO("[patch]   guest {:#010x}: {} -> {}", addr, search, write);
