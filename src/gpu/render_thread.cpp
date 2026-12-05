@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include "gpu/render_sequence.h"
+#include "gpu/lockwatch.h"
 #include "gpu/fable2_timeline.h"
 #include "gpu/render_thread.h"
 #include "gpu_capture.h"
@@ -578,6 +579,7 @@ RenderEnqueue::RenderEnqueue() : lock_(queue().produce_mutex) {
     q.head_cache = q.head.load(std::memory_order_acquire);
     if (t - q.head_cache >= kQueueSlots) {
       EOT_CPU_ZONE("render queue full");
+      const i64 full_begin = fable2::lockwatch::BeginWait();
       PublishTail(q);
       std::unique_lock cv_lock(q.cv_mutex);
       q.producer_sleeping.store(true, std::memory_order_seq_cst);
@@ -587,6 +589,7 @@ RenderEnqueue::RenderEnqueue() : lock_(queue().produce_mutex) {
       });
       q.producer_sleeping.store(false, std::memory_order_seq_cst);
       q.head_cache = q.head.load(std::memory_order_acquire);
+      fable2::lockwatch::EndWait(fable2::lockwatch::queue_full, full_begin);
     }
   }
   if (q.stop.load(std::memory_order_acquire)) {
@@ -632,6 +635,7 @@ void RenderThreadWait(u64 seq) {
   auto &q = queue();
   if (q.track.Executed() >= seq)
     return;
+  const i64 wait_begin = fable2::lockwatch::BeginWait();
   q.producer_waiting.fetch_add(1, std::memory_order_acq_rel);
   {
     std::unique_lock lock(q.cv_mutex);
@@ -641,6 +645,7 @@ void RenderThreadWait(u64 seq) {
     });
   }
   q.producer_waiting.fetch_sub(1, std::memory_order_acq_rel);
+  fable2::lockwatch::EndWait(fable2::lockwatch::render_wait, wait_begin);
 }
 
 void RenderThreadUnlock(u32 resource_va) {

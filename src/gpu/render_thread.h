@@ -32,6 +32,10 @@ bool UploadRingInit();
 // Upload ring: frames as the game's thread captures them (see frame_ring.cpp).
 // 2: with 3, occlusion query results flickered while standing still (cause not found;
 // 2026-11-13), and 2 also suffice for the game's thread running one frame ahead.
+// 3 measured again 2026-12-05, now with instrumentation: the front end sat at 24 ms (vs 16.6 with 2), the log
+// recorded "stuck frame ring ... behind 1 slots 3" and a 2616 ms ring wait. The same experiment on 2026-11-13 had
+// left "occlusion query results flickered" with the cause unfound; both are consistent with deeper pipelining
+// delaying the GPU-done bookkeeping the ring and query reads depend on. 2 stands.
 constexpr u32 kUploadRingSlots = 2;
 void UploadRingNextCapturedFrame();  // game's thread, at its Present
 void UploadRingFramePresented();     // render thread, PresentLocked

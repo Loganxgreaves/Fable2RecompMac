@@ -19,6 +19,10 @@ u32 ThreadIndex();
 void ClaimThread(u32 index);  // the render thread claims slot 1
 
 void FrameBegin();
+// A wait that has already finished (e.g. time spent acquiring a lock): recorded with explicit bounds.
+void RecordWait(i64 begin, i64 end);
+i64 GapThresholdNs();   // the recording threshold, so other modules do not need the cvar name
+bool LockWatchEnabled();
 void FrameEnd();
 void PauseBegin();
 void PauseEnd();

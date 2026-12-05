@@ -32,6 +32,7 @@ REXCVAR_DEFINE_BOOL(fable2_destroy_when_queue_idle, true, "Fable2",
 
 #include "core/logging.h"
 #include "gpu/queries.h"
+#include "gpu/lockwatch.h"
 #include "gpu/writeback.h"
 #include "gpu/render_thread.h"
 #include "gpu/device.h"
@@ -708,8 +709,11 @@ void UploadRingNextCapturedFrame() {
   if (next >= kRingSlots) {
     // The slot's previous user is frame next - kRingSlots: frames 0..that one done.
     const u64 need = next - kRingSlots + 1;
+    const i64 ring_wait_begin = fable2::lockwatch::BeginWait();
     std::unique_lock lock(g_done_mutex);
-    if (!g_done_cv.wait_for(lock, std::chrono::seconds(2), [&] { return g_gpu_done_frames >= need; })) {
+    const bool done = g_done_cv.wait_for(lock, std::chrono::seconds(2), [&] { return g_gpu_done_frames >= need; });
+    fable2::lockwatch::EndWait(fable2::lockwatch::upload_ring, ring_wait_begin);
+    if (!done) {
       static std::atomic<u32> logged{0};
       if (logged.fetch_add(1) < 8)
         EOT_WARN("[upload-ring] frame {}: the GPU finished only {} of {} frames after 2 s; reusing the slot",

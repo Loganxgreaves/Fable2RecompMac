@@ -9,6 +9,7 @@
 
 #include "core/logging.h"
 #include "gpu/frame_timeline.h"
+#include "gpu/lockwatch.h"
 
 namespace fable2::tl {
 
@@ -31,6 +32,8 @@ REXCVAR_DEFINE_INT32(fable2_timeline, 0, "Fable2",
 REXCVAR_DEFINE_INT32(fable2_timeline_gap_us, 200, "Fable2", "Diagnostic: timeline gaps shorter than this are ignored");
 REXCVAR_DEFINE_BOOL(fable2_timeline_draws, false, "Fable2",
                     "Diagnostic: timeline also records per-draw capture (overflows the 4096-slot recorder in busy scenes)");
+REXCVAR_DEFINE_BOOL(fable2_lock_watch, true, "Fable2",
+                    "Diagnostic: time the wait before the contended locks and report it with the frame counters");
 }  // namespace
 
 i64 NowNs() {
@@ -97,6 +100,7 @@ void FrameBegin() {
     t_thread = 0;
     t_claimed = true;
   }
+  lockwatch::ReportIfDue();
   PollCvars();
   if (!Active())
     return;
@@ -113,6 +117,16 @@ void FrameBegin() {
   }
   g_rec.BeginFrame(now);
   g_guest = g_rec.Open(timeline::Kind::GuestTick, 0, now);
+}
+
+i64 GapThresholdNs() { return i64(REXCVAR_GET(fable2_timeline_gap_us)) * 1000; }
+bool LockWatchEnabled() { return REXCVAR_GET(fable2_lock_watch); }
+
+void RecordWait(i64 begin, i64 end) {
+  if (!Active() || !g_rec.frame_open || end <= begin)
+    return;
+  const u32 i = g_rec.Open(timeline::Kind::Wait, t_thread, begin);
+  g_rec.Close(i, end);
 }
 
 void FrameEnd() {
@@ -153,3 +167,62 @@ void Scope::End() {
 Scope::~Scope() { End(); }
 
 }  // namespace fable2::tl
+
+namespace fable2::lockwatch {
+lockwait::Gauge gauge;
+lockwait::Gauge render_wait;
+lockwait::Gauge queue_full;
+lockwait::Gauge upload_ring;
+
+Guard::Guard(std::mutex &mutex) : m(&mutex) {
+  const std::int64_t t0 = fable2::tl::NowNs();
+  m->lock();
+  const std::int64_t t1 = fable2::tl::NowNs();
+  gauge.threshold_ns = fable2::tl::GapThresholdNs();
+  gauge.Add(t1 - t0);
+  if (lockwait::WorthRecording(t1 - t0, gauge.threshold_ns))
+    fable2::tl::RecordWait(t0, t1);
+}
+
+Guard::~Guard() {
+  if (m)
+    m->unlock();
+}
+
+i64 BeginWait() { return fable2::tl::NowNs(); }
+
+void EndWait(lockwait::Gauge &g, i64 begin) {
+  const i64 end = fable2::tl::NowNs();
+  g.threshold_ns = fable2::tl::GapThresholdNs();
+  g.Add(end - begin);
+  if (lockwait::WorthRecording(end - begin, g.threshold_ns))
+    fable2::tl::RecordWait(begin, end);
+}
+
+void ReportIfDue() {
+  if (!fable2::tl::LockWatchEnabled())
+    return;
+  gauge.EndFrame();
+  render_wait.EndFrame();
+  queue_full.EndFrame();
+  upload_ring.EndFrame();
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(1))
+    return;
+  last = now;
+  const lockwait::Stats m = gauge.Rollover();
+  const lockwait::Stats r = render_wait.Rollover();
+  const lockwait::Stats f = queue_full.Rollover();
+  const lockwait::Stats u = upload_ring.Rollover();
+  if (m.attempts == 0 && r.attempts == 0 && f.attempts == 0 && u.attempts == 0)
+    return;
+  EOT_INFO("[wait] mutex {:.2f} ms/s (worst {:.2f}, {}/{} contended) | render-wait {:.2f} ms/s over {} calls "
+           "(worst {:.2f}) | queue-full {:.2f} ms/s over {} waits (worst {:.2f}) | upload-ring {:.2f} ms/s over "
+           "{} waits (worst {:.2f})",
+           double(m.waited_ns) / 1e6, double(m.max_ns) / 1e6, m.contended, m.attempts,
+           double(r.waited_ns) / 1e6, r.attempts, double(r.max_ns) / 1e6,
+           double(f.waited_ns) / 1e6, f.attempts, double(f.max_ns) / 1e6,
+           double(u.waited_ns) / 1e6, u.attempts, double(u.max_ns) / 1e6);
+}
+}  // namespace fable2::lockwatch

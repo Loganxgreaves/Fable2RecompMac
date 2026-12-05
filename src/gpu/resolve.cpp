@@ -20,6 +20,7 @@
 #include <rex/cvar.h>
 #include "core/memory_helpers.h"
 #include "gpu/resolve_policy.h"
+#include "gpu/lockwatch.h"
 #include "gpu/backend.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
@@ -358,7 +359,7 @@ void ResolveGuest(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_va
                       clear_color_va, clear_z, pk))
     return;
   pk.clearDestOnly = clear_only;
-  std::lock_guard video_lock(s.mutex);
+  auto video_lock = fable2::lockwatch::Take(s.mutex);
   ReplayResolveLocked(s, pk);
 }
 

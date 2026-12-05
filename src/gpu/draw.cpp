@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include "gpu/draw.h"
+#include "gpu/lockwatch.h"
 #include "gpu/queries.h"
 
 #include <thread>
@@ -1448,7 +1449,7 @@ void PoolDrainRetired(VideoState &s, BufferPool &pool) {
     if (RenderThreadActive()) {
       RenderThreadRetire(b.release());
     } else {
-      std::lock_guard video_lock(s.mutex);
+      auto video_lock = fable2::lockwatch::Take(s.mutex);
       ParkBuffer(s, std::move(b));
     }
   }
@@ -5011,7 +5012,7 @@ void ExecuteDraw(u32 device_va, u32 prim, GeometryPlan &geom,
   PoolDrainRetired(s, pull_mirrors().pool);
   if (!captured)
     return;
-  std::lock_guard video_lock(s.mutex);
+  auto video_lock = fable2::lockwatch::Take(s.mutex);
   ReplayDrawLocked(s, packet);
 }
 
@@ -5390,7 +5391,7 @@ void ClearGuestTargets(u32 device_va, u32 flags, u32 rect_va, u32 color_va, floa
   ClearPacket pk;
   if (!CaptureClear(device_va, flags, rect_va, color_va, z, stencil, pk))
     return;
-  std::lock_guard video_lock(s.mutex);
+  auto video_lock = fable2::lockwatch::Take(s.mutex);
   ReplayClearLocked(s, pk);
 }
 
