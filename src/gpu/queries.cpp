@@ -42,7 +42,11 @@ REXCVAR_DEFINE_BOOL(fable2_query_binary, false, "Fable2",
                     "Native renderer: occlusion queries answer 0 (no host sample) or fully visible");
 REXCVAR_DEFINE_BOOL(fable2_query_stale_visible, true, "Fable2",
                     "Native renderer: an occlusion query whose latest count is not in yet reports fully visible");
-REXCVAR_DEFINE_INT32(fable2_query_hold, 2, "Fable2",
+// 20 frames of hysteresis, not 2. Measured in the Rookridge inn at 0.5 render scale: small furniture produced
+// zero host samples for more than 4 consecutive frames (27% of published counts are zero), so a short window let
+// whole objects disappear and reappear. With 20 the pop stopped and the frame time did not change measurably -
+// culling still drops what is genuinely off screen, it just no longer flickers what is between sample points.
+REXCVAR_DEFINE_INT32(fable2_query_hold, 20, "Fable2",
                      "Native renderer: occlusion queries report the largest of their last N host counts (1-4)");
 REXCVAR_DEFINE_BOOL(fable2_query_skip_forced, true, "Fable2",
                     "Native renderer: no host occlusion query for tests reported fully visible anyway");
@@ -77,7 +81,7 @@ struct Result {
   u64 samples = 0;
   // The last counts published for this query, newest first: GetData reports
   // their maximum (fable2_query_hold) so a one-frame zero hides nothing.
-  u64 recent[4] = {};
+  u64 recent[32] = {};
   u32 recentCount = 0;
 };
 
@@ -254,10 +258,10 @@ void QueriesSlotRecycledLocked(VideoState &s, u32 slot_index) {
             ++g_query_zero;
           r.generation = e.generation;
           r.samples = n;
-          for (u32 i = 3; i > 0; --i)
+          for (u32 i = 31; i > 0; --i)
             r.recent[i] = r.recent[i - 1];
           r.recent[0] = n;
-          r.recentCount = std::min(r.recentCount + 1, 4u);
+          r.recentCount = std::min(r.recentCount + 1, 32u);
         }
         ++g_published;
         g_sample_sum += n;
@@ -403,7 +407,13 @@ bool QueryResult(u32 query_va, u64 *samples) {
   // counts hide light glows behind walls (the white haze in Lucian's castle
   // with every test forced visible), but a single frame's zero made objects
   // and textures pop in and out while the camera moved.
-  const u32 hold = static_cast<u32>(std::clamp(REXCVAR_GET(fable2_query_hold), 1, 4));
+  //
+  // Raised from a maximum of 4: measured in the Rookridge inn at 0.5 render scale, an object stayed at zero
+  // samples for longer than 4 frames, so a hold of 4 did not stop it disappearing - at half resolution the
+  // object is between sample points most frames, and pops in only when a sample happens to land on it. The
+  // counter showed 27% of published counts as zero. A window long enough to bridge the gap keeps it drawn while
+  // culling still drops what is genuinely off screen.
+  const u32 hold = static_cast<u32>(std::clamp(REXCVAR_GET(fable2_query_hold), 1, 32));
   u64 best = result->second.samples;
   for (u32 i = 0; i < std::min(hold, result->second.recentCount); ++i)
     best = std::max(best, result->second.recent[i]);
