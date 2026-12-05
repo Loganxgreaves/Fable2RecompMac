@@ -51,6 +51,9 @@ REXCVAR_DEFINE_INT32(fable2_poke_value, 0, "Fable2", "32-bit value to write at f
 REXCVAR_DEFINE_INT32(fable2_poke_apply, 0, "Fable2", "Bump to write fable2_poke_value at fable2_poke_addr");
 
 REXCVAR_DEFINE_INT32(fable2_diff_snapshot, 0, "Fable2", "Bump to capture the heap for a later diff");
+REXCVAR_DEFINE_INT32(fable2_diff_delta, 0, "Fable2",
+                     "With fable2_diff_report: only report addresses that dropped by exactly this much "
+                     "(0 = any drop up to 100000)");
 REXCVAR_DEFINE_INT32(fable2_diff_report, 0, "Fable2",
                      "Bump after spending money: lists addresses whose value fell by a small amount");
 
@@ -144,7 +147,7 @@ void Fable2MemoryPatchStart() {
         } else {
           auto *b0 = mem0->virtual_membase();
           u32 reported = 0;
-          for (size_t off = 0; off + 4 <= g_snapshot.size() && reported < 24; off += 4) {
+          for (size_t off = 0; off + 4 <= g_snapshot.size() && reported < 40; off += 4) {
             u32 before, after;
             std::memcpy(&before, g_snapshot.data() + off, 4);
             std::memcpy(&after, b0 + arena_base + off, 4);
@@ -153,7 +156,8 @@ void Fable2MemoryPatchStart() {
             if (before == after || before < after || before > 100000000u || after > 100000000u)
               continue;
             const u32 drop = before - after;
-            if (drop > 100000u)
+            const u32 want = static_cast<u32>(REXCVAR_GET(fable2_diff_delta));
+            if (want != 0 ? drop != want : drop > 100000u)
               continue;
             EOT_WARN("[patch] diff {:#010x}: {} -> {} (dropped {})", arena_base + static_cast<u32>(off),
                      before, after, drop);
