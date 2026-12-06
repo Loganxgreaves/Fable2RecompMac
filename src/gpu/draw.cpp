@@ -5350,6 +5350,10 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       for (u32 i = 0; i < 4; ++i)
         r.rtColor[i] = pk.targets.colorVa[i];
       r.rtDepth = pk.targets.depthVa;
+      if (pk.targets.colorVa[0]) {
+        if (GuestTexture *tgt = GetGuestTexture(s, pk.targets.colorVa[0], false))
+          r.rtBase = tgt->baseAddress;
+      }
       r.vs = vs ? vs->hash : 0;
       r.ps = ps ? ps->hash : 0;
       r.layout = reinterpret_cast<u64>(pk.layout);
@@ -5600,6 +5604,10 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         // The fetch record is not an address; the bound texture object is in the slot's register.
         const u32 tex_va = dev.U32(dev::kTextureObject0 + 4 * i);
         r.textureVas[i] = tex_va;
+        if (tex_va) {
+          if (GuestTexture *gt = GetGuestTexture(s, tex_va, false))
+            r.textureBases[i] = gt->baseAddress;
+        }
         if (tex_va) {
           bool seen = false;
           for (u32 q : g_pending_scene_tex_dumps)

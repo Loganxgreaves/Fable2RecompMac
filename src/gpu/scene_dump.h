@@ -50,9 +50,17 @@ struct SceneDumpDraw {
   u64 sharedConstsOffset = 0, sharedConstsSize = 0;
   // Guest header addresses of the bound textures, so an offline renderer can pair each slot with a dumped image.
   u32 textureVas[16] = {};
+  // The guest memory behind each bound texture. When a texture is a render target's surface, this equals the surface
+  // address another draw wrote - which is the edge that turns a draw list into a pass graph. Without it, "written then
+  // read" is zero for every surface and the chain from the presented image back to the draws cannot be walked.
+  u32 textureBases[16] = {};
   // The render targets this draw wrote, so passes can be reconstructed rather than guessed.
   u32 rtColor[4] = {};
   u32 rtDepth = 0;
+  // The DATA address behind the colour target, attempted by resolving the target VA as a texture. It comes back 0 for
+  // every draw: a render target is a *surface*, not a texture, so GetGuestTexture does not resolve it. Kept as an
+  // explicit record that the obvious bridge from a written surface to a read texture does not exist.
+  u32 rtBase = 0;
   // Per-draw render state. Without it a consumer must guess, and guessing turns a frame into overlapping spaghetti:
   // Fable mixes opaque, alpha-masked, additive and depth-independent draws in one list.
   bool blendEnabled = false;
@@ -129,7 +137,7 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                  "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"layout\":\"%016llx\",\"topology\":%u,"
                  "\"vertexCount\":%u,\"indexCount\":%u,\"indexed\":%s,\"index32\":%s,\"baseVertex\":%d,"
                  "\"indexBlob\":[%llu,%llu],\"vsConsts\":[%llu,%llu],\"psConsts\":[%llu,%llu],"
-                 "\"sharedConsts\":[%llu,%llu],\"rtColor\":[%u,%u,%u,%u],\"rtDepth\":%u,"
+                 "\"sharedConsts\":[%llu,%llu],\"rtColor\":[%u,%u,%u,%u],\"rtDepth\":%u,\"rtBase\":%u,"
                  "\"blend\":[%d,%u,%u,%u,%u,%u,%u,%u],\"cull\":%u,\"depth\":[%d,%d,%u],\"frontFace\":%u,"
                  "\"streams\":[",
                  d ? "," : "", static_cast<unsigned long long>(r.vs), static_cast<unsigned long long>(r.ps),
@@ -143,7 +151,7 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                  static_cast<unsigned long long>(r.psConstsSize),
                  static_cast<unsigned long long>(r.sharedConstsOffset),
                  static_cast<unsigned long long>(r.sharedConstsSize),
-                 r.rtColor[0], r.rtColor[1], r.rtColor[2], r.rtColor[3], r.rtDepth,
+                 r.rtColor[0], r.rtColor[1], r.rtColor[2], r.rtColor[3], r.rtDepth, r.rtBase,
                  r.blendEnabled ? 1 : 0, r.blendSrc, r.blendDst, r.blendOp, r.blendSrcAlpha, r.blendDstAlpha,
                  r.blendOpAlpha, r.colorWriteMask, r.cullMode, r.depthEnabled ? 1 : 0,
                  r.depthWriteEnabled ? 1 : 0, r.depthFunction, r.frontFace);
@@ -165,8 +173,8 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
     for (u32 s = 0; s < 16; ++s) {
       if (!(r.textureMask & (1u << s)))
         continue;
-      std::fprintf(out, "%s{\"slot\":%u,\"key\":%u,\"va\":%u}", first ? "" : ",", s, r.textureKeys[s],
-                   r.textureVas[s]);
+      std::fprintf(out, "%s{\"slot\":%u,\"key\":%u,\"va\":%u,\"base\":%u}", first ? "" : ",", s,
+                   r.textureKeys[s], r.textureVas[s], r.textureBases[s]);
       first = false;
     }
     std::fprintf(out, "]}");
