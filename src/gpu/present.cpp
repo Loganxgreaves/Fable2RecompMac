@@ -96,6 +96,9 @@ REXCVAR_DEFINE_BOOL(fable2_diag_pass_gpu, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_diag_pass_timing, false, "Fable2",
                     "Native renderer: diag frames time render passes (a timestamp before each pass begin) "
                     "instead of draws");
+REXCVAR_DEFINE_INT32(fable2_capture_depth, 0, "Fable2",
+                   "Native renderer: on this guest frame, write the scene depth to logs/scene/depth.f32 "
+                   "so world positions can be reconstructed from it (geometry capture, step 1)");
 REXCVAR_DEFINE_BOOL(fable2_lazy_clears, true, "Fable2",
                     "Native renderer: full clears wait for the next pass that draws into the image and "
                     "become its load action (no clear-only passes)");
@@ -1375,6 +1378,33 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   cmd->barriers(plume::RenderBarrierStage::NONE, &to_present, 1);
   s.perf.present_blit_ms += static_cast<f64>(PerfNow() - blit_t0) * PerfMsPerTick();
 
+  // Geometry capture, step 1: read the scene depth back once, so a renderer that is not this one can reconstruct
+  // world positions from it. Depth is final here and the command list is still open, which is what the readback
+  // helper needs. The camera (c0..c3) travels in the scene dump; with both, world = inverse(VP) * (ndc, depth).
+  // "Arm" means "capture the next frame": an absolute frame number was fragile because the cvar is polled at some
+  // interval and frames move fast. Set to 0 to re-arm.
+  static bool depth_captured = false;
+  const i32 want = REXCVAR_GET(fable2_capture_depth);
+  if (want <= 0)
+    depth_captured = false;
+  if (want > 0 && !depth_captured && s.scene_depth_va) {
+    depth_captured = true;
+    if (GuestSurface *ds = GetGuestSurface(s, s.scene_depth_va); ds != nullptr) {
+      HostTexture *cap = nullptr;
+      if (ds->single.valid())
+        cap = &ds->single;            // the 1x twin: the readback helper refuses multisampled images
+      else if (ds->host.valid() && ds->host.sampleCount == 1)
+        cap = &ds->host;
+      if (cap != nullptr) {
+        const u32 w = cap->width, h = cap->height;
+        if (DumpHostRawLocked(s, *cap, "logs/scene/depth.f32"))
+          EOT_INFO("[scenedump] depth captured {}x{} (scene depth {:#x}) -> logs/scene/depth.f32", w, h,
+                   s.scene_depth_va);
+      } else {
+        EOT_WARN("[scenedump] scene depth {:#x} has no 1x image to read back", s.scene_depth_va);
+      }
+    }
+  }
   QueriesBeforeSubmitLocked(s);
   FlushGeometryStaging(s);
   GpuTimingFrameEnd(cmd);

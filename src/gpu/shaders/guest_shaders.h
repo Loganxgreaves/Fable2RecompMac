@@ -47,6 +47,10 @@ enum class VsVariant : u8 { Trimmed = 0, Full = 1, PositionOnly = 2, Velocity = 
 VsVariant VsVariantFor(const ShaderCacheEntry *vs, const ShaderCacheEntry *ps, bool null_ps,
                        bool velocity = false);
 bool EntryHasVelocity(const ShaderCacheEntry *e);
+// The SPIR-V the renderer actually compiles for this entry and variant. Not the same thing as the shader bank's
+// microcode: the terrain shaders have no per-vertex input at all and only become drawable once the variant's vertex
+// pulling is injected, so a consumer that translates the bank bytes instead renders nothing.
+const u8 *EntrySpirvBytes(const ShaderCacheEntry &e, VsVariant variant, u32 *size);
 
 plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask, bool is_pixel,
                                          bool worker = false,

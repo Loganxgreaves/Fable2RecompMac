@@ -20,6 +20,7 @@ struct SceneDumpElement {
   u32 format = 0;     // plume::RenderFormat value, opaque to the consumer except as an identity
   u32 slot = 0;
   u32 offset = 0;     // bytes within the vertex
+  u32 location = 0;   // the attribute location the shader actually declares (varyings are re-packed per variant)
   std::string name;   // the semantic name as the port knows it
 };
 
@@ -52,6 +53,15 @@ struct SceneDumpDraw {
   // The render targets this draw wrote, so passes can be reconstructed rather than guessed.
   u32 rtColor[4] = {};
   u32 rtDepth = 0;
+  // Per-draw render state. Without it a consumer must guess, and guessing turns a frame into overlapping spaghetti:
+  // Fable mixes opaque, alpha-masked, additive and depth-independent draws in one list.
+  bool blendEnabled = false;
+  u32 blendSrc = 0, blendDst = 0, blendOp = 0, blendSrcAlpha = 0, blendDstAlpha = 0, blendOpAlpha = 0;
+  u32 colorWriteMask = 0xFF;
+  u32 cullMode = 0;
+  bool depthEnabled = false, depthWriteEnabled = false;
+  u32 depthFunction = 0;
+  u32 frontFace = 0;
   std::vector<SceneDumpElement> elements;
   u32 textureMask = 0;
   u32 textureKeys[16] = {};
@@ -115,7 +125,9 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                  "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"layout\":\"%016llx\",\"topology\":%u,"
                  "\"vertexCount\":%u,\"indexCount\":%u,\"indexed\":%s,\"index32\":%s,\"baseVertex\":%d,"
                  "\"indexBlob\":[%llu,%llu],\"vsConsts\":[%llu,%llu],\"psConsts\":[%llu,%llu],"
-                 "\"sharedConsts\":[%llu,%llu],\"rtColor\":[%u,%u,%u,%u],\"rtDepth\":%u,\"streams\":[",
+                 "\"sharedConsts\":[%llu,%llu],\"rtColor\":[%u,%u,%u,%u],\"rtDepth\":%u,"
+                 "\"blend\":[%d,%u,%u,%u,%u,%u,%u,%u],\"cull\":%u,\"depth\":[%d,%d,%u],\"frontFace\":%u,"
+                 "\"streams\":[",
                  d ? "," : "", static_cast<unsigned long long>(r.vs), static_cast<unsigned long long>(r.ps),
                  static_cast<unsigned long long>(r.layout), r.topology, r.vertexCount, r.indexCount,
                  r.indexed ? "true" : "false", r.index32 ? "true" : "false", r.baseVertex,
@@ -127,7 +139,10 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                  static_cast<unsigned long long>(r.psConstsSize),
                  static_cast<unsigned long long>(r.sharedConstsOffset),
                  static_cast<unsigned long long>(r.sharedConstsSize),
-                 r.rtColor[0], r.rtColor[1], r.rtColor[2], r.rtColor[3], r.rtDepth);
+                 r.rtColor[0], r.rtColor[1], r.rtColor[2], r.rtColor[3], r.rtDepth,
+                 r.blendEnabled ? 1 : 0, r.blendSrc, r.blendDst, r.blendOp, r.blendSrcAlpha, r.blendDstAlpha,
+                 r.blendOpAlpha, r.colorWriteMask, r.cullMode, r.depthEnabled ? 1 : 0,
+                 r.depthWriteEnabled ? 1 : 0, r.depthFunction, r.frontFace);
     for (u32 s = 0; s < r.streamCount && s < 16; ++s)
       std::fprintf(out, "%s{\"stride\":%u,\"blob\":[%llu,%llu]}", s ? "," : "", r.streams[s].vertexStrideBytes,
                    static_cast<unsigned long long>(r.streams[s].blobOffset),
@@ -135,8 +150,11 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
     std::fprintf(out, "],\"elements\":[");
     for (size_t e = 0; e < r.elements.size(); ++e) {
       const SceneDumpElement &el = r.elements[e];
-      std::fprintf(out, "%s{\"semantic\":\"%s\",\"code\":%u,\"index\":%u,\"format\":%u,\"slot\":%u,\"offset\":%u}",
-                   e ? "," : "", el.name.c_str(), el.semantic, el.semanticIndex, el.format, el.slot, el.offset);
+      std::fprintf(out,
+                   "%s{\"semantic\":\"%s\",\"code\":%u,\"index\":%u,\"format\":%u,\"slot\":%u,\"offset\":%u,"
+                   "\"location\":%u}",
+                   e ? "," : "", el.name.c_str(), el.semantic, el.semanticIndex, el.format, el.slot, el.offset,
+                   el.location);
     }
     std::fprintf(out, "],\"textures\":[");
     bool first = true;

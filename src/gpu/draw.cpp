@@ -5276,6 +5276,44 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           dump.blob.resize(off);
         }
       }
+      // The SPIR-V the renderer actually compiles for this draw's shaders, variant included. The bank's microcode is
+      // not enough: the landscape vertex shader has no per-vertex input at all and is only drawable once the variant's
+      // vertex pulling is injected, so anything translating the bank bytes instead renders an empty frame.
+      {
+        static std::unordered_set<u64> dumped_shaders;
+        const VsVariant variant = VsVariantFor(vs ? vs->entry : nullptr, ps ? ps->entry : nullptr, ps == nullptr,
+                                                targets.velocity != nullptr);
+        // A runtime-translated shader has no cache entry until its translation lands. Without this the dump misses
+        // 8 vertex shaders covering 1068 draws - a third of the frame - because they were still in flight when the
+        // frame was recorded.
+        if (vs && !vs->entry)
+          AttachRuntimeShader(const_cast<GuestShader &>(*vs));
+        if (ps && !ps->entry)
+          AttachRuntimeShader(const_cast<GuestShader &>(*ps));
+        const std::pair<const ShaderCacheEntry *, bool> wanted[2] = {{vs ? vs->entry : nullptr, false},
+                                                                     {ps ? ps->entry : nullptr, true}};
+        for (const auto &[entry, is_pixel] : wanted) {
+          if (!entry)
+            continue;
+          // (entry is resolved below from the GuestShader, which may still be waiting on a runtime translation)
+          const u64 key = (is_pixel ? 1ull : 0ull) | (u64(variant) << 1) | (entry->hash << 8);
+          if (!dumped_shaders.insert(key).second)
+            continue;
+          u32 size = 0;
+          const u8 *bytes = EntrySpirvBytes(*entry, variant, &size);
+          if (!bytes || !size)
+            continue;
+          char path[256];
+          std::snprintf(path, sizeof(path), "logs/scene/shaders/%016llx_%s_v%u.spv",
+                        static_cast<unsigned long long>(entry->hash), is_pixel ? "ps" : "vs",
+                        static_cast<u32>(variant));
+          if (FILE *f = std::fopen(path, "wb")) {
+            std::fwrite(bytes, 1, size, f);
+            std::fclose(f);
+            EOT_INFO("[scenedump] shader {} -> {} ({} bytes)", is_pixel ? "ps" : "vs", path, size);
+          }
+        }
+      }
       SceneDumpDraw r;
       // The SharedConstants block as uploaded for this draw. Deduplicated: it is ~1.3 KB and identical for whole
       // groups of draws, so the blob would otherwise grow by ~4 MB of repeats.
@@ -5422,6 +5460,7 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
             de.format = static_cast<u32>(el.type) & 0x3F;
             de.slot = stream;
             de.offset = el.offset;
+            de.location = e;  // pull sites are declared in shader order, which is the location space
             r.elements.push_back(de);
             // The stride belongs to the stream, not the element.
             if (r.streams[stream].stride == 0)
@@ -5517,8 +5556,29 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           out.format = static_cast<u32>(el.format);
           out.slot = el.slotIndex;
           out.offset = el.alignedByteOffset;
+          // The location the shader declares. The variants re-pack attributes, so element order is not the answer -
+          // assuming it was is why geometry scrambled in the offline scene renderer.
+          out.location = el.location;
           r.elements.push_back(out);
         }
+      }
+      {
+        // Recorded from the port's own PipelineState, which is what it hands the backend - not re-derived from the
+        // registers here, so consumer and port cannot disagree about what a draw's state was.
+        r.cullMode = static_cast<u32>(st.cull);
+        r.frontFace = static_cast<u32>(st.frontFace);
+        r.depthEnabled = st.depthEnable;
+        r.depthWriteEnabled = st.depthWrite;
+        r.depthFunction = static_cast<u32>(st.depthFunc);
+        const plume::RenderBlendDesc &b = st.blend[0];
+        r.blendEnabled = b.blendEnabled;
+        r.blendSrc = static_cast<u32>(b.srcBlend);
+        r.blendDst = static_cast<u32>(b.dstBlend);
+        r.blendOp = static_cast<u32>(b.blendOp);
+        r.blendSrcAlpha = static_cast<u32>(b.srcBlendAlpha);
+        r.blendDstAlpha = static_cast<u32>(b.dstBlendAlpha);
+        r.blendOpAlpha = static_cast<u32>(b.blendOpAlpha);
+        r.colorWriteMask = b.renderTargetWriteMask;
       }
       r.textureMask = pk.texHeaderMask;
       for (u32 i = 0; i < 16; ++i) {

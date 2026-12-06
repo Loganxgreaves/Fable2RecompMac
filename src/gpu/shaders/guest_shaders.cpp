@@ -226,6 +226,10 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 
 }
 
+const u8 *EntrySpirvBytes(const ShaderCacheEntry &e, VsVariant variant, u32 *size) {
+  return EntryBytes(e, size, variant);
+}
+
 bool GuestShadersInit() {
   auto &c = cache();
   if (c.ready)
