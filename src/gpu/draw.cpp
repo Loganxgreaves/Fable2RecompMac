@@ -5203,6 +5203,20 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     // starts. Writing the whole file after every draw made the file unreadable while it was live (and cost ~600 MB of
     // writes a frame).
     static bool dumped = false;
+    static bool was_armed = false;
+    static u64 best_verts = 0;
+    static std::unordered_set<u64> dumped_shaders;
+    // Every static above must reset on the rising edge of the cvar, or a second capture in the same process silently
+    // does nothing: `best_verts` keeps the previous run's total so no frame ever looks "richer", and `dumped_shaders`
+    // keeps every hash so no shader is ever written again.
+    if (want > 0 && !was_armed) {
+      dumped = false;
+      dump_frame = 0;
+      best_verts = 0;
+      dumped_shaders.clear();
+      EOT_INFO("[scenedump] armed: state reset for a fresh capture");
+    }
+    was_armed = want > 0;
     if (want <= 0) {
       dumped = false;
       dump_frame = 0;
@@ -5223,7 +5237,6 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         u64 total_verts = 0;
         for (const SceneDumpDraw &d : dump.draws)
           total_verts += d.vertexCount;
-        static u64 best_verts = 0;
         if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
@@ -5280,7 +5293,6 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       // not enough: the landscape vertex shader has no per-vertex input at all and is only drawable once the variant's
       // vertex pulling is injected, so anything translating the bank bytes instead renders an empty frame.
       {
-        static std::unordered_set<u64> dumped_shaders;
         const VsVariant variant = VsVariantFor(vs ? vs->entry : nullptr, ps ? ps->entry : nullptr, ps == nullptr,
                                                 targets.velocity != nullptr);
         // A runtime-translated shader has no cache entry until its translation lands. Without this the dump misses
