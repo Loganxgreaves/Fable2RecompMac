@@ -1108,6 +1108,10 @@ bool PulledSlice(DeviceView dev, const GuestShader &vs, u32 slot, u32 dwords, u3
   return true;
 }
 
+// Filled while a scene dump is armed: the pull-table entries of the draw being recorded, with their bytes.
+std::vector<ScenePullEntry> g_scene_pull_entries;
+std::vector<u8> g_scene_pull_blob;
+
 bool UploadVertexPullTable(DeviceView dev, const GuestShader &vs, const std::vector<u8> &pulled_slots,
                            u64 *table_va, u32 stream0_va = 0, u32 stream0_bytes = 0, u32 vtx_lo = 0,
                            u32 vtx_hi = 0, u32 (*out_sites)[4] = nullptr) {
@@ -1182,6 +1186,18 @@ bool UploadVertexPullTable(DeviceView dev, const GuestShader &vs, const std::vec
         if (const u64 va = PulledBufferAddress(state(), st, u64(dwords) * 4, src, preswap)) {
           table[slot] = {va, dwords, (d1 & 3) | (preswap ? 0x10u : 0u)};
           state().perf.pull_mirrored_bytes += u64(dwords) * 4;
+          // Mirrored buffers are the COMMON case (about a thousand draws a frame), so the capture has to record them
+          // here as well - hooking only the copy path recorded nothing at all.
+          if (g_scene_dump_armed_for_edges) {
+            ScenePullEntry e;
+            e.slot = slot;
+            e.sizeDwords = dwords;
+            e.endian = d1 & 3;
+            e.blobOffset = g_scene_pull_blob.size();
+            e.blobSize = u64(dwords) * 4;
+            g_scene_pull_blob.insert(g_scene_pull_blob.end(), src, src + u64(dwords) * 4);
+            g_scene_pull_entries.push_back(e);
+          }
           continue;
         }
       }
@@ -5243,6 +5259,10 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         // The surface the last presented frame came from: the one a consumer should compare against a reference.
         dump.presented = s.last_front_buffer_va;
         dump.resolves = g_scene_resolve_edges;
+        // The title's gamma ramp: without it a consumer of these surfaces renders about three times too dark.
+        dump.gamma_mode = static_cast<u32>(s.gamma_mode);
+        std::memcpy(dump.gamma_table, s.gamma_table, sizeof(dump.gamma_table));
+        std::memcpy(dump.gamma_pwl, s.gamma_pwl, sizeof(dump.gamma_pwl));
         if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
@@ -5401,7 +5421,32 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           if (stride)
             ++stride_from_reg;
         }
-        u64 size = stride ? u64(pk.vertexCount) * stride : u64(pk.views[i].size);
+        // An indexed draw often arrives with vertexCount 0 - the port knows the index count, not the vertex count -
+        // and `0 * stride` copied NOTHING, which is why 1197 of 2045 draws in a measured frame had no vertex bytes at
+        // all. Derive the extent from the highest index the draw actually reads.
+        u64 vertices = pk.vertexCount;
+        if (vertices == 0 && pk.indexed) {
+          const u8 *idx = nullptr;
+          u32 count = pk.index_count, elem = 0;
+          if (pk.hasCached) {
+            idx = pk.cached.cpu;
+            elem = pk.cached.is32 ? 4 : 2;
+          } else if (pk.index_alloc && pk.index_alloc.cpu) {
+            idx = pk.index_alloc.cpu;
+            elem = 4;  // the port uploads generated indices as u32
+          }
+          if (idx && count && elem) {
+            u32 hi = 0;
+            for (u32 k = 0; k < count; ++k) {
+              const u32 v = elem == 4 ? reinterpret_cast<const u32 *>(idx)[k]
+                                      : reinterpret_cast<const u16 *>(idx)[k];
+              if (v != 0xFFFFu && v > hi)
+                hi = v;
+            }
+            vertices = u64(hi) + 1;
+          }
+        }
+        u64 size = stride ? vertices * stride : u64(pk.views[i].size);
         // Only clamp by the view size when the port actually set one: it is 0 on most draws, and min(x, 0) = 0 made
         // 373,586 stream copies empty, which is why 1,686 draws arrived with no bytes.
         if (pk.views[i].size)
@@ -5601,6 +5646,17 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         r.blendDstAlpha = static_cast<u32>(b.dstBlendAlpha);
         r.blendOpAlpha = static_cast<u32>(b.blendOpAlpha);
         r.colorWriteMask = b.renderTargetWriteMask;
+      }
+      if (!g_scene_pull_entries.empty()) {
+        // Move the collected pull data into the frame blob and record where it landed.
+        const u64 base = dump.blob.size();
+        dump.blob.insert(dump.blob.end(), g_scene_pull_blob.begin(), g_scene_pull_blob.end());
+        for (ScenePullEntry e : g_scene_pull_entries) {
+          e.blobOffset += base;
+          r.pull.push_back(e);
+        }
+        g_scene_pull_entries.clear();
+        g_scene_pull_blob.clear();
       }
       r.textureMask = pk.texHeaderMask;
       for (u32 i = 0; i < 16; ++i) {
@@ -6208,6 +6264,28 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
 
 // Temporary diagnostics: texture dumps queued by draws, run at a safe point
 // (the start of a resolve) because a dump submits the command list.
+// Largest byte in a binary PPM, or 0 when the file is missing or unreadable. Used to tell "dumped" from "dumped and
+// actually empty".
+static u32 PpmMaxByte(const char *path) {
+  FILE *f = std::fopen(path, "rb");
+  if (!f)
+    return 0;
+  char line[128];
+  for (int i = 0; i < 3; ++i)
+    if (!std::fgets(line, sizeof(line), f)) {
+      std::fclose(f);
+      return 0;
+    }
+  u32 max = 0;
+  u8 buf[65536];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+    for (size_t i = 0; i < n; ++i)
+      max = std::max<u32>(max, buf[i]);
+  std::fclose(f);
+  return max;
+}
+
 void RunPendingTextureDumpsLocked(VideoState &s) {
   for (const auto &[t, path] : g_pending_bound_dumps)
     if (t && t->host.texture)
@@ -6236,6 +6314,11 @@ void RunPendingTextureDumpsLocked(VideoState &s) {
     }
   }
   g_pending_texture_dumps.clear();
+  // A texture dumped the first time it is bound can still be empty: some are uploaded after their first bind, and a
+  // black texture is *present* but useless - which is how 16 of 364 captured textures ended up entirely black and made
+  // their draws shade to black. Verify the file and keep asking for it on later frames until it has content.
+  static std::unordered_map<u32, u32> scene_tex_attempts;
+  std::vector<u32> retry;
   for (u32 tex_va : g_pending_scene_tex_dumps) {
     GuestTexture *gt = GetGuestTexture(s, tex_va, false);
     if (!gt || !gt->host.texture)
@@ -6243,8 +6326,12 @@ void RunPendingTextureDumpsLocked(VideoState &s) {
     char path[256];
     std::snprintf(path, sizeof(path), "logs/scene/tex/%08x.ppm", tex_va);
     DumpHostTextureLocked(s, gt->host, path, 1.0f, kInvalidDescriptorIndex, kIdentityFetchSwizzle);
+    if (PpmMaxByte(path) == 0 && scene_tex_attempts[tex_va] < 6) {
+      ++scene_tex_attempts[tex_va];
+      retry.push_back(tex_va);
+    }
   }
-  g_pending_scene_tex_dumps.clear();
+  g_pending_scene_tex_dumps = std::move(retry);
 }
 
 

@@ -30,6 +30,16 @@ struct SceneDumpElement {
   std::string name;   // the semantic name as the port knows it
 };
 
+// One entry of the vertex pull table, plus the bytes it points at. The table is how this title feeds vertices to most
+// of its draws: 96 entries of {u64 address, u32 sizeDwords, u32 endian}, read by the shader through
+// SharedConstants::vertexPullTable. A consumer must copy the bytes, rewrite the address and point the table at its copy.
+struct ScenePullEntry {
+  u32 slot = 0;
+  u32 sizeDwords = 0;
+  u32 endian = 0;
+  u64 blobOffset = 0, blobSize = 0;
+};
+
 struct SceneDumpDraw {
   u64 vs = 0, ps = 0;
   u64 layout = 0;
@@ -60,6 +70,8 @@ struct SceneDumpDraw {
   // address another draw wrote - which is the edge that turns a draw list into a pass graph. Without it, "written then
   // read" is zero for every surface and the chain from the presented image back to the draws cannot be walked.
   u32 textureBases[16] = {};
+  // Vertex pull table entries for this draw (see ScenePullEntry), with their bytes in the frame blob.
+  std::vector<ScenePullEntry> pull;
   // The render targets this draw wrote, so passes can be reconstructed rather than guessed.
   u32 rtColor[4] = {};
   u32 rtDepth = 0;
@@ -90,6 +102,12 @@ struct SceneDumpFrame {
   // into a pass graph - a draw writes the source, a later draw reads the destination - and it cannot be inferred from
   // addresses, because a render target is a surface and a sampled image is a texture.
   std::vector<std::pair<u32, u32>> resolves;
+  // The console gamma ramp, as the game set it through D3DDevice_SetGammaRamp. The port applies it while presenting;
+  // a consumer that draws the scene surfaces without it renders un-gamma'd, which reads as roughly a third of the
+  // reference brightness. Stored in its own small binary next to the JSON (mode, then 3x256 table, then 3x128x2 PWL).
+  u32 gamma_mode = 0;
+  u16 gamma_table[3][256] = {};
+  u16 gamma_pwl[3][128][2] = {};
   // The surface the frame was presented from. Without it a consumer must rank every surface it produced against a
   // reference image to guess which one is "the picture"; with it, there is exactly one to look at.
   u32 presented = 0;
@@ -123,6 +141,18 @@ inline const char *SemanticName(const char *name, u32 *code) {
 
 // Writes frame.json and frame.bin. Returns false if either cannot be opened.
 inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_path, const SceneDumpFrame &f) {
+  // gamma.bin sits beside the JSON: 4-byte mode + table + PWL.
+  {
+    std::string gamma_path = json_path;
+    const size_t slash = gamma_path.find_last_of('/');
+    gamma_path = (slash == std::string::npos ? std::string() : gamma_path.substr(0, slash + 1)) + "gamma.bin";
+    if (FILE *g = std::fopen(gamma_path.c_str(), "wb")) {
+      std::fwrite(&f.gamma_mode, sizeof(f.gamma_mode), 1, g);
+      std::fwrite(f.gamma_table, sizeof(f.gamma_table), 1, g);
+      std::fwrite(f.gamma_pwl, sizeof(f.gamma_pwl), 1, g);
+      std::fclose(g);
+    }
+  }
   FILE *bin = std::fopen(bin_path.c_str(), "wb");
   if (!bin)
     return false;
@@ -183,6 +213,12 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                    e ? "," : "", el.name.c_str(), el.semantic, el.semanticIndex, el.format, el.slot, el.offset,
                    el.location);
     }
+    std::fprintf(out, "],\"pull\":[");
+    for (size_t i = 0; i < r.pull.size(); ++i)
+      std::fprintf(out, "%s{\"slot\":%u,\"dwords\":%u,\"endian\":%u,\"blob\":[%llu,%llu]}", i ? "," : "",
+                   r.pull[i].slot, r.pull[i].sizeDwords, r.pull[i].endian,
+                   static_cast<unsigned long long>(r.pull[i].blobOffset),
+                   static_cast<unsigned long long>(r.pull[i].blobSize));
     std::fprintf(out, "],\"textures\":[");
     bool first = true;
     for (u32 s = 0; s < 16; ++s) {
