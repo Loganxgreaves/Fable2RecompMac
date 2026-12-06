@@ -1287,6 +1287,13 @@ std::vector<std::pair<u32, u32>> g_pending_texture_dumps;
 // frame.json. The dump previously carried slots and guest addresses but no pixels, so an offline renderer had geometry
 // and shaders but nothing to sample.
 std::vector<u32> g_pending_scene_tex_dumps;
+// Metal requires buffer offsets to be 4-byte aligned, and the blob was appended to without padding, so a consumer
+// binding a stream by offset hit an unaligned address and the draw was rejected - which rendered every pass black
+// while still reporting the draws as issued.
+static void AlignSceneBlob(std::vector<u8> &blob) {
+  while (blob.size() % 4 != 0)
+    blob.push_back(0);
+}
 // Temporary (dog coat): the textures a listed vertex shader's diag draw had
 // bound, kept alive until the dump runs.
 std::vector<std::pair<std::shared_ptr<GuestTexture>, std::string>> g_pending_bound_dumps;
@@ -5263,7 +5270,13 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         dump.gamma_mode = static_cast<u32>(s.gamma_mode);
         std::memcpy(dump.gamma_table, s.gamma_table, sizeof(dump.gamma_table));
         std::memcpy(dump.gamma_pwl, s.gamma_pwl, sizeof(dump.gamma_pwl));
-        if (total_verts > best_verts) {
+        // Only write a frame in which every shader's translation had landed: a frame missing five shaders loses a third
+        // of its draws and its shaders can never be added afterwards.
+        if (dump.missing_shader_entries != 0) {
+          static u32 skipped = 0;
+          if (++skipped <= 3)
+            EOT_INFO("[scenedump] waiting: {} draws had a shader still translating", dump.missing_shader_entries);
+        } else if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
           EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
@@ -5352,6 +5365,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           }
         }
       }
+      if ((!vs || !vs->entry) && vs)
+        ++dump.missing_shader_entries;
       SceneDumpDraw r;
       // The SharedConstants block as uploaded for this draw. Deduplicated: it is ~1.3 KB and identical for whole
       // groups of draws, so the blob would otherwise grow by ~4 MB of repeats.
@@ -5386,7 +5401,11 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       r.indexCount = pk.index_count;
       r.indexed = pk.indexed || pk.hasCached;
       r.index32 = pk.hasCached ? pk.cached.is32 : true;
+      // If every stream could be rebased by the base vertex, the draw no longer needs one.
       r.baseVertex = pk.host_base_vertex;
+      const bool rebased = pk.host_base_vertex > 0;
+      if (rebased)
+        r.baseVertex = 0;
       r.streamCount = pk.max_slot + 1;
       if (r.streamCount > 16)
         r.streamCount = 16;
@@ -5443,9 +5462,16 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
               if (v != 0xFFFFu && v > hi)
                 hi = v;
             }
+            // The shader fetches at baseVertex + index. Rather than copying baseVertex extra vertices at the front
+            // (which for a draw with base 400815 is ~19 MB and still exceeded the clamp), the copy is REBASED: it starts
+            // at baseVertex's byte offset and the recorded base becomes 0. Out-of-range fetches return zeros, which
+            // renders as a triangle stretched from a real surface to the world origin.
             vertices = u64(hi) + 1;
           }
         }
+        u64 base_byte = 0;
+        if (stride && pk.host_base_vertex > 0)
+          base_byte = u64(pk.host_base_vertex) * stride;
         u64 size = stride ? vertices * stride : u64(pk.views[i].size);
         // Only clamp by the view size when the port actually set one: it is 0 on most draws, and min(x, 0) = 0 made
         // 373,586 stream copies empty, which is why 1,686 draws arrived with no bytes.
@@ -5457,15 +5483,19 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
             ++dump_zero_size;
           continue;
         }
+        AlignSceneBlob(dump.blob);
+        if (base_byte + size > (pk.views[i].size ? pk.views[i].size : base_byte + size))
+          base_byte = 0;  // the rebase does not fit the view: keep the original base
         r.streams[i].blobOffset = dump.blob.size();
         r.streams[i].blobSize = size;
-        dump.blob.insert(dump.blob.end(), base + offset, base + offset + size);
+        dump.blob.insert(dump.blob.end(), base + offset + base_byte, base + offset + base_byte + size);
       }
       // The uploaded constant blocks: the per-draw transforms live here, and there is no other way for a consumer to
       // see them. Small (a few KB a draw).
       auto copy_consts = [&](const UploadAlloc &alloc, u64 *off, u64 *size) {
         if (!alloc.cpu || alloc.size == 0 || alloc.size > (1ull << 20))
           return;
+        AlignSceneBlob(dump.blob);
         *off = dump.blob.size();
         *size = alloc.size;
         dump.blob.insert(dump.blob.end(), alloc.cpu, alloc.cpu + alloc.size);
@@ -5485,7 +5515,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           r.index32 = true;
         }
         if (src && count && count <= (1u << 21)) {
-          r.indexBlobOffset = dump.blob.size();
+          AlignSceneBlob(dump.blob);
+        r.indexBlobOffset = dump.blob.size();
           r.indexBlobSize = count * elem;
           dump.blob.insert(dump.blob.end(), src, src + count * elem);
         }
@@ -5649,6 +5680,7 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       }
       if (!g_scene_pull_entries.empty()) {
         // Move the collected pull data into the frame blob and record where it landed.
+        AlignSceneBlob(dump.blob);
         const u64 base = dump.blob.size();
         dump.blob.insert(dump.blob.end(), g_scene_pull_blob.begin(), g_scene_pull_blob.end());
         for (ScenePullEntry e : g_scene_pull_entries) {
@@ -6326,6 +6358,14 @@ void RunPendingTextureDumpsLocked(VideoState &s) {
     char path[256];
     std::snprintf(path, sizeof(path), "logs/scene/tex/%08x.ppm", tex_va);
     DumpHostTextureLocked(s, gt->host, path, 1.0f, kInvalidDescriptorIndex, kIdentityFetchSwizzle);
+    // Record the source format. The dump renders into an R8G8B8A8_UNORM target, so an sRGB source is decoded to linear
+    // on the way out; a consumer must re-encode exactly those and leave the rest raw. Without the format it can only
+    // guess a single correction for everything, which is wrong in one direction or the other.
+    if (FILE *fmt = std::fopen("logs/scene/tex_formats.txt", "a"))
+    {
+      std::fprintf(fmt, "%08x %u\n", tex_va, static_cast<u32>(gt->host.format));
+      std::fclose(fmt);
+    }
     if (PpmMaxByte(path) == 0 && scene_tex_attempts[tex_va] < 6) {
       ++scene_tex_attempts[tex_va];
       retry.push_back(tex_va);

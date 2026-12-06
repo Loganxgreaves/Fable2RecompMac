@@ -111,6 +111,9 @@ struct SceneDumpFrame {
   // The surface the frame was presented from. Without it a consumer must rank every surface it produced against a
   // reference image to guess which one is "the picture"; with it, there is exactly one to look at.
   u32 presented = 0;
+  // Draws recorded while a shader's runtime translation had not landed yet. Their SPIR-V cannot be dumped, so the frame
+  // is not worth writing: 5 vertex shaders covered 614 draws of 2040 in a measured frame and were simply absent.
+  u32 missing_shader_entries = 0;
   std::vector<SceneDumpDraw> draws;
   u64 guestVsConstsOffset = 0, guestVsConstsSize = 0;  // the guest's own VS float register file
   std::vector<u8> blob;  // every draw's vertex and index bytes, back to back
