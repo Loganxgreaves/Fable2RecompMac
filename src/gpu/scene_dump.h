@@ -72,6 +72,9 @@ struct SceneDumpFrame {
   bool hasCamera = false;
   float camera[16] = {};
   u32 targets[4] = {};
+  // The surface the frame was presented from. Without it a consumer must rank every surface it produced against a
+  // reference image to guess which one is "the picture"; with it, there is exactly one to look at.
+  u32 presented = 0;
   std::vector<SceneDumpDraw> draws;
   u64 guestVsConstsOffset = 0, guestVsConstsSize = 0;  // the guest's own VS float register file
   std::vector<u8> blob;  // every draw's vertex and index bytes, back to back
@@ -115,8 +118,9 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
   std::fprintf(out, "{\"frame\":%u,\"hasCamera\":%s,\"camera\":[", f.frame, f.hasCamera ? "true" : "false");
   for (int i = 0; i < 16; ++i)
     std::fprintf(out, "%s%.6f", i ? "," : "", f.camera[i]);
-  std::fprintf(out, "],\"targets\":[%u,%u,%u,%u],\"bin\":\"frame.bin\",\"blobBytes\":%zu,\"guestVsConsts\":[%llu,%llu],\"draws\":[",
-               f.targets[0], f.targets[1], f.targets[2], f.targets[3], f.blob.size(),
+  std::fprintf(out, "],\"targets\":[%u,%u,%u,%u],\"presented\":%u,\"bin\":\"frame.bin\",\"blobBytes\":%zu,"
+               "\"guestVsConsts\":[%llu,%llu],\"draws\":[",
+               f.targets[0], f.targets[1], f.targets[2], f.targets[3], f.presented, f.blob.size(),
                static_cast<unsigned long long>(f.guestVsConstsOffset),
                static_cast<unsigned long long>(f.guestVsConstsSize));
   for (size_t d = 0; d < f.draws.size(); ++d) {

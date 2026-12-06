@@ -5237,6 +5237,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         u64 total_verts = 0;
         for (const SceneDumpDraw &d : dump.draws)
           total_verts += d.vertexCount;
+        // The surface the last presented frame came from: the one a consumer should compare against a reference.
+        dump.presented = s.last_front_buffer_va;
         if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
