@@ -29,6 +29,7 @@
 #include "gpu/render_thread.h"
 
 #include "gpu/draw.h"
+#include "gpu/scene_dump.h"
 #include "gpu/format.h"
 #include "gpu/settings.h"
 #include "gpu/patches/aspect_ratio.h"
@@ -53,6 +54,10 @@ REXCVAR_DEFINE_BOOL(fable2_debug_skip_shadow_resolves, false, "Fable2", "Debug: 
 REXCVAR_DEFINE_BOOL(fable2_diag_redirect, false, "Fable2", "Diagnostic: log depth resolves against the depth redirect's conditions");
 
 namespace eot::gpu {
+
+std::vector<std::pair<u32, u32>> g_scene_resolve_edges;
+i32 g_scene_dump_armed_for_edges = 0;
+
 void NoteBakeSurface(u32 va);
 
 // fable2_bake_auto_mips. Fable 2 renders ~12 characters a frame into 256x256
@@ -473,6 +478,10 @@ void ResolveDiagDumpFrame(VideoState &s, u64 frame) {
 }
 
 void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
+  // While the scene dump is armed, remember this resolve's endpoints: the source is a surface some draw wrote, the
+  // destination is a texture some later draw may sample. Without these edges the pass graph has no links at all.
+  if (g_scene_dump_armed_for_edges && pk.srcVa && pk.destVa && g_scene_resolve_edges.size() < 4096)
+    g_scene_resolve_edges.push_back({pk.srcVa, pk.destVa});
   ResolveDiagRecord(s, pk);
   ++s.perf.resolve_packets;
   if (s.ready && s.command_list_open)

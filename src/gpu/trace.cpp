@@ -136,7 +136,10 @@ void EndFrame(u64 frame_index) {
   s.lines.clear();
   // Fable 2: on-demand triggers, files next to the executable. trace_now traces
   // the next frame, diag_now logs (and with eot_diag_dump dumps) the next one.
-  if (frames_seen % 30 == 0) {
+  // Every 30 frames was chosen to keep the file checks off the hot path, but during a capture the game drops to a few
+  // frames a second, so "every 30 frames" becomes half a minute and every arm/disarm costs that long. A stat per 5
+  // frames is still nothing next to a frame, and it makes the capture loop responsive.
+  if (frames_seen % 5 == 0) {
     std::error_code ec;
     const auto dir = rex::filesystem::GetExecutableFolder();
     if (std::filesystem::remove(dir / "trace_now", ec)) {

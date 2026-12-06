@@ -5214,12 +5214,15 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       dump_frame = 0;
       best_verts = 0;
       dumped_shaders.clear();
+      g_scene_resolve_edges.clear();
+      g_scene_dump_armed_for_edges = 1;
       EOT_INFO("[scenedump] armed: state reset for a fresh capture");
     }
     was_armed = want > 0;
     if (want <= 0) {
       dumped = false;
       dump_frame = 0;
+      g_scene_dump_armed_for_edges = 0;
     } else if (!dumped) {
       if (dump_frame == 0) {
         dump = SceneDumpFrame{};
@@ -5239,6 +5242,7 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           total_verts += d.vertexCount;
         // The surface the last presented frame came from: the one a consumer should compare against a reference.
         dump.presented = s.last_front_buffer_va;
+        dump.resolves = g_scene_resolve_edges;
         if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);

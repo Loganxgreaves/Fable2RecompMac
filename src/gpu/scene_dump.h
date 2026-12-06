@@ -13,6 +13,12 @@
 
 namespace eot::gpu {
 
+// Resolve edges recorded while a scene dump is armed: {source surface VA, destination texture VA}. Defined in
+// resolve.cpp so both the recorder and the dump see one entity (defining them in draw.cpp put them in an anonymous
+// namespace, where they have internal linkage and the linker cannot find them).
+extern std::vector<std::pair<u32, u32>> g_scene_resolve_edges;
+extern i32 g_scene_dump_armed_for_edges;
+
 struct SceneDumpElement {
   u32 semantic = 0;   // which semantic name: 0 POSITION, 1 NORMAL, 2 TEXCOORD, 3 BLENDINDICES, 4 BLENDWEIGHT,
                       // 5 COLOR, 6 TANGENT, 7 BINORMAL, 8 other (the name is also written as a string)
@@ -80,6 +86,10 @@ struct SceneDumpFrame {
   bool hasCamera = false;
   float camera[16] = {};
   u32 targets[4] = {};
+  // Resolves performed this frame: {source surface VA, destination texture VA}. This is the edge that turns a draw list
+  // into a pass graph - a draw writes the source, a later draw reads the destination - and it cannot be inferred from
+  // addresses, because a render target is a surface and a sampled image is a texture.
+  std::vector<std::pair<u32, u32>> resolves;
   // The surface the frame was presented from. Without it a consumer must rank every surface it produced against a
   // reference image to guess which one is "the picture"; with it, there is exactly one to look at.
   u32 presented = 0;
@@ -126,9 +136,14 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
   std::fprintf(out, "{\"frame\":%u,\"hasCamera\":%s,\"camera\":[", f.frame, f.hasCamera ? "true" : "false");
   for (int i = 0; i < 16; ++i)
     std::fprintf(out, "%s%.6f", i ? "," : "", f.camera[i]);
-  std::fprintf(out, "],\"targets\":[%u,%u,%u,%u],\"presented\":%u,\"bin\":\"frame.bin\",\"blobBytes\":%zu,"
-               "\"guestVsConsts\":[%llu,%llu],\"draws\":[",
-               f.targets[0], f.targets[1], f.targets[2], f.targets[3], f.presented, f.blob.size(),
+  // One call per field group, with its own arguments: splitting a format string away from its arguments silently
+  // prints whatever happened to be in the registers, which showed up as a presented surface of 0xa3a3a3a3.
+  std::fprintf(out, "],\"targets\":[%u,%u,%u,%u],\"presented\":%u,\"resolves\":[",
+               f.targets[0], f.targets[1], f.targets[2], f.targets[3], f.presented);
+  for (size_t i = 0; i < f.resolves.size(); ++i)
+    std::fprintf(out, "%s[%u,%u]", i ? "," : "", f.resolves[i].first, f.resolves[i].second);
+  std::fprintf(out, "],\"bin\":\"frame.bin\",\"blobBytes\":%zu,\"guestVsConsts\":[%llu,%llu],\"draws\":[",
+               f.blob.size(),
                static_cast<unsigned long long>(f.guestVsConstsOffset),
                static_cast<unsigned long long>(f.guestVsConstsSize));
   for (size_t d = 0; d < f.draws.size(); ++d) {
