@@ -819,11 +819,14 @@ void LogPerfLocked(VideoState &s) {
       if (n > 0)
         EOT_INFO("[passes] per frame: {:.1f} render passes, {:.1f} of them >= 2 Mpixel | lazy clears {:.1f}: "
                  "{:.1f} as load actions, {:.1f} done the old way | guest clears {:.1f}, resolves {:.1f}, "
-                 "transitions {:.1f}",
+                 "transitions {:.1f} | attachment reloads {:.1f} ({:.0f} MB) of {} binds | pass splits that are not "
+                 "target changes {:.1f}",
                  static_cast<f64>(begins) / n, static_cast<f64>(big) / n, static_cast<f64>(deferred) / n,
                  static_cast<f64>(at_load) / n, static_cast<f64>(flushed) / n,
                  static_cast<f64>(p.clear_packets) / n, static_cast<f64>(p.resolve_packets) / n,
-                 static_cast<f64>(p.transition_packets) / n);
+                 static_cast<f64>(p.transition_packets) / n, static_cast<f64>(p.pass_reloads) / n,
+                 p.pass_reload_mb / n, static_cast<u64>(p.pass_binds / n),
+                 begins > p.pass_binds ? static_cast<f64>(begins - p.pass_binds) / n : 0.0);
     }
     // Diag frames trace every render pass (begin size, and where it ended).
     plume::g_passTraceFn = [](bool begin, uint32_t w, uint32_t h, uint32_t attachments, const void *caller) {

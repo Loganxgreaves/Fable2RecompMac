@@ -76,6 +76,16 @@ struct PerfCounters {
   u32 index_bind_requests = 0, index_bind_calls = 0;
   u32 framebuffer_cache_hits = 0;
   u32 texture_bind_requests = 0, texture_bind_hits = 0;
+  // M4's ceiling (docs/NATIVE-RENDERER-PLAN.md): a pass that starts by LOADING an attachment which was already written
+  // earlier in the same frame pays a store+reload of the whole surface. A deferred frame graph is the only thing that
+  // can remove those boundaries, so their number and their bytes are what decides whether M4 is worth building. The
+  // byte figure is w*h*samples*4 and is a census, not an accounting.
+  u32 pass_binds = 0, pass_reloads = 0;
+  f64 pass_reload_mb = 0.0;
+  // Pass SPLITS that are not target changes (defined as plume's pass count minus the port's binds). A split stores and
+  // reloads the attachments; the number is derived, not counted, because a barrier only splits the pass when it
+  // touches a bound attachment (plume_metal.cpp barriers()) and counting every barrier call overstates it 60:1.
+  u32 pass_splits = 0;
   // Where the bind time goes, split by the two paths through the slot loop. `bind` in the [perf] line is the total,
   // and 7 600 slot visits a frame at 350 ns each is either "many cheap probes" or "few dear resolutions" - those
   // need opposite fixes, so guessing here costs a build and a boot each way.

@@ -585,6 +585,27 @@ bool BindImages(VideoState &s, HostTexture *const colors[4], u32 color_count, Ho
   if (same_targets) {
     s.perf.framebuffer_cache_hits++;
   } else {
+    // A new pass. If one of its attachments already holds this frame's content and the pass does not clear it, the
+    // hardware must store what was there and load it back - the boundary cost a deferred frame graph would remove.
+    // Guarded on `seen_frame == guest_frames` so the first pass on a surface is not counted as a reload.
+    ++s.perf.pass_binds;
+    if (!init_clear) {
+      f64 bytes = 0.0;
+      auto reload = [&](HostTexture *image) {
+        if (!image || image->frameWritten != s.guest_frames)
+          return false;
+        bytes += static_cast<f64>(image->width) * image->height * (image->sampleCount ? image->sampleCount : 1) * 4.0;
+        return true;
+      };
+      bool any = false;
+      for (u32 i = 0; i < color_count; ++i)
+        any = reload(colors[i]) || any;
+      any = reload(depth) || any;
+      if (any) {
+        ++s.perf.pass_reloads;
+        s.perf.pass_reload_mb += bytes / (1024.0 * 1024.0);
+      }
+    }
     plume::RenderFramebuffer *fb = GetFramebuffer(s, colors, color_count, depth);
     if (!fb)
       return false;
@@ -593,6 +614,21 @@ bool BindImages(VideoState &s, HostTexture *const colors[4], u32 color_count, Ho
       s.bound_framebuffer = fb;
     }
     s.bound_draw_color_count = color_count;
+    {
+      f64 bytes = 0.0;
+      for (u32 i = 0; i < color_count; ++i)
+        if (colors[i]) {
+          colors[i]->frameWritten = s.guest_frames;
+          bytes += static_cast<f64>(colors[i]->width) * colors[i]->height *
+                   (colors[i]->sampleCount ? colors[i]->sampleCount : 1) * 4.0;
+        }
+      if (depth)
+        bytes += static_cast<f64>(depth->width) * depth->height *
+                 (depth->sampleCount ? depth->sampleCount : 1) * 4.0;
+      (void)bytes;
+    }
+    if (depth)
+      depth->frameWritten = s.guest_frames;
     for (u32 i = 0; i < 4; ++i)
       s.bound_draw_colors[i] = i < color_count ? colors[i]->texture.get() : nullptr;
     s.bound_draw_depth = depth ? depth->texture.get() : nullptr;

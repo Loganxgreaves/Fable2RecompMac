@@ -49,6 +49,9 @@ struct HostTexture {
   u32 mipLevels = 1;
   u32 arraySize = 1;
   u32 sampleCount = 1;
+  // The guest frame in which this image was last used as a render target. Used by the M4 census in BindImages: a pass
+  // that binds an image already written this frame without clearing it pays a store+reload.
+  u64 frameWritten = ~0ull;
   bool isDepth = false;
   bool renderable = false;
   bool needsClear = false;
