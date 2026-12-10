@@ -23,6 +23,7 @@ set(FABLE2_TEST_SOURCES
   section8_zpass.cpp
   section9_zpass_scan.cpp
   section10_draw_merge.cpp
+  section11_native_frame.cpp
 )
 
 add_executable(fable2_tests ${FABLE2_TEST_SOURCES})

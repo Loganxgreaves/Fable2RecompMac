@@ -5,7 +5,10 @@
 #include "gpu/render_sequence.h"
 #include "gpu/lockwatch.h"
 #include "gpu/fable2_timeline.h"
+#include "gpu/native_frame.h"
 #include "gpu/render_thread.h"
+
+#include <type_traits>
 #include "gpu/zpass_scan.h"
 #include "gpu_capture.h"
 #include "gpu/queries.h"
@@ -61,6 +64,18 @@ REXCVAR_DEFINE_BOOL(fable2_present_early_release, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_zpass_reclear, true, "Fable2",
                     "Native renderer: when the scene depth is just cleared, the emulated Z pass records the "
                     "clear again instead of saving and restoring a copy");
+
+// The frame tape (gpu/native_frame.h, docs/NATIVE-RENDERER-PLAN.md M0). Record one frame's commands, then re-execute
+// them as often as wanted: a renderer experiment costs a replay instead of a 44-70 s boot. Off by default and free
+// when off - the recorder is one branch per command.
+REXCVAR_DEFINE_INT32(fable2_native_record, 0, "Fable2",
+                     "Native renderer: record the next N frames' command tape (0 = off). Reported in [native]");
+REXCVAR_DEFINE_INT32(fable2_native_replay, 0, "Fable2",
+                     "Native renderer: 1 = present the recorded tape instead of the guest's draws (the guest keeps "
+                     "running underneath: its queries/retires still execute, its draws do not). Records one frame "
+                     "first if no tape exists");
+REXCVAR_DEFINE_INT32(fable2_native_tape_commands, 4096, "Fable2",
+                     "Native renderer: capacity of the frame tape in commands (~13 KB each, so 4096 is ~53 MB)");
 
 namespace eot::gpu {
 
@@ -146,7 +161,157 @@ void Prefetch(const RenderCommand &c) {
       eot::cpu::Prefetch(image + b.base + off);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The frame tape: record the commands the frame actually executed, then re-execute them.
+//
+// The record is taken here, at the one place every command passes through, and it copies the port's own
+// `RenderCommand` - which already carries the draw packet, its device-state window (the four pages the draw reads),
+// its targets, its captured pull sites and its shader pointers. That is why the tape needs no reconstruction: it is
+// the render thread's input, verbatim.
+static_assert(std::is_trivially_copyable_v<RenderCommand>,
+              "the frame tape copies commands by value; a command with heap members would need a deep copy");
+
+namespace tape {
+
+using Tape = native::FrameTape<RenderCommand>;
+
+Tape &Get() {
+  static auto *t = new Tape;  // never freed: the render thread owns it for the life of the process
+  return *t;
+}
+
+// Where a recording may start, and how many frames it owes (native_frame.h: an arm waits for a frame boundary).
+native::Recorder recorder;
+u64 start_ticks = 0;
+// Emulated-Z-pass draws replayed during the frame being recorded. They are not commands, so they cannot be taped.
+u32 prerun_seen = 0;
+// Rising-edge detection for both cvars, so an experiment can be repeated in one session: setting replay to 1 again
+// must record a *fresh* frame, not silently keep presenting the tape from ten minutes ago.
+i32 last_replay_cvar = 0;
+i32 last_record_cvar = 0;
+
+// Replay state for the render thread.
+bool replaying = false;
+bool replay_announced = false;
+// fable2_native_replay=2: replay the frame once, immediately after it is recorded. The upload ring keeps the recorded
+// frame's host data alive until the next captured frame, so a one-shot replay right there reads the bytes the draws
+// were built from - a full-frame replay with no ownership problem. Anything later needs the tape to own its bytes.
+bool replay_once = false;
+u64 live_skipped = 0;  // the guest's own commands consumed without executing, since replay started
+
+u32 replays_since_report = 0;
+u64 skipped_at_last_report = 0;
+
+native::Kind KindOf(RenderCommandType type) {
+  switch (type) {
+  case RenderCommandType::Draw: return native::Kind::Draw;
+  case RenderCommandType::Clear: return native::Kind::Clear;
+  case RenderCommandType::Resolve: return native::Kind::Resolve;
+  case RenderCommandType::Present: return native::Kind::Present;
+  case RenderCommandType::Unlock:
+  case RenderCommandType::Retire:
+  case RenderCommandType::QueryBegin:
+  case RenderCommandType::QueryEnd: return native::Kind::Other;
+  }
+  return native::Kind::Other;
+}
+
+// Called once per render-thread iteration. `fable2_native_replay=1` means "record a frame, then present it" - the
+// whole experiment in one cvar, so no second cvar_now write, no second arm, and no raised edge to miss.
+void ArmIfNeeded() {
+  const i32 replay = REXCVAR_GET(fable2_native_replay);
+  const i32 record = REXCVAR_GET(fable2_native_record);
+  const bool replay_rose = replay > 0 && last_replay_cvar <= 0;
+  const bool record_rose = record > 0 && record != last_record_cvar;
+  last_replay_cvar = replay;
+  last_record_cvar = record;
+  if (replay <= 0 && record <= 0) {
+    if (replaying) {
+      replaying = false;
+      EOT_INFO("[native] replay off: the guest draws again ({} of its commands were consumed while it was on)",
+               live_skipped);
+    }
+    recorder.Cancel();
+    return;
+  }
+  if (!replay_rose && !record_rose)
+    return;
+  Get().set_capacity(static_cast<std::size_t>(std::max(1, REXCVAR_GET(fable2_native_tape_commands))));
+  Get().Clear();
+  replaying = false;
+  replay_announced = false;
+  recorder.Arm(replay > 0 ? 1 : record);
+  EOT_INFO("[native] armed: recording {} frame(s), starting at the next frame boundary (cap {} commands)",
+           replay > 0 ? 1 : record, Get().capacity());
+}
+
+// Returns true when this command was appended, so the caller can annotate a live decision on it.
+bool Note(RenderCommand &c) {
+  if (replaying)
+    return false;
+  const native::Kind kind = KindOf(c.type);
+  // Bookkeeping is not part of the picture, and replaying it would retire buffers twice.
+  if (kind == native::Kind::Other)
+    return false;
+  const native::Recorder::Verdict verdict = recorder.OnCommand(kind);
+  if (verdict == native::Recorder::Verdict::Idle)
+    return false;
+  if (verdict == native::Recorder::Verdict::StartAppend) {
+    Get().set_capacity(static_cast<std::size_t>(std::max(1, REXCVAR_GET(fable2_native_tape_commands))));
+    Get().Clear();
+    start_ticks = PerfNow();
+    prerun_seen = 0;
+  }
+  const bool appended = Get().Append(c);
+  if (verdict == native::Recorder::Verdict::AppendClose) {
+    Get().EndFrame(true);
+    Get().stats().record_us = static_cast<u64>((PerfNow() - start_ticks) * PerfMsPerTick() * 1000.0);
+    const native::Stats &st = Get().stats();
+    EOT_INFO("[native] recorded: {}", native::FormatTapeStats(st));
+    if (!st.complete)
+      EOT_WARN("[native] the recorded frame is not whole ({} commands, no present or capacity {} exhausted): "
+               "replay would show a partial frame",
+               st.commands, Get().capacity());
+    if (prerun_seen) {
+      // The emulated Z pass draws the scene a second time, depth-only, and saves/restores the depth buffer with raw
+      // copyTextureRegion calls - none of which is a command in this queue, so none of it is on the tape. Say so
+      // instead of replaying a frame that is quietly missing ~800 draws and two depth copies.
+      Get().stats().complete = false;
+      EOT_WARN("[native] the emulated Z pass ran during this frame ({} replayed draws): its depth save/restore is "
+               "not a queued command and is not on the tape, so the tape is NOT a whole frame. Record with "
+               "fable2_zpass_emulation=0",
+               prerun_seen);
+    }
+    const i32 mode = REXCVAR_GET(fable2_native_replay);
+    if (mode > 0) {
+      if (!st.complete) {
+        replaying = false;
+        replay_once = false;
+        EOT_WARN("[native] replay refused: the tape is not a whole frame");
+      } else {
+        replay_once = mode == 2;
+        replaying = true;
+        replay_announced = false;
+      }
+    }
+  }
+  return appended;
+}
+
+// The live frame skipped this command on purpose (the Z pass's late resolve). The tape must remember the decision:
+// re-executing it would draw more than the live frame did and the parity difference would be our own doing.
+void MarkSuppressed() { Get().MarkLastSuppressed(); }
+
+// The emulated Z pass's replayed draws are counted, not taped: see the warning at the end of the frame.
+void NotePrerun() {
+  if (recorder.recording() && !replaying)
+    ++prerun_seen;
+}
+
+}  // namespace tape
+
 void Execute(VideoState &s, Queue &q, RenderCommand &c) {
+  const bool taped = tape::Note(c);
   switch (c.type) {
   case RenderCommandType::Draw: {
     fable2::tl::Scope tl_draw(timeline::Kind::Draw);
@@ -165,6 +330,8 @@ void Execute(VideoState &s, Queue &q, RenderCommand &c) {
       // No chunk submit here either: it is mid-scene, and a submit would end
       // the colour pass (store + reload of the MSAA targets) all the same.
       s.perf.resolve_noops++;
+      if (taped)
+        tape::MarkSuppressed();
       PublishExecuted(q, c.seq);
       break;
     }
@@ -243,6 +410,72 @@ void PublishHead(Queue &q, u64 head) {
   if (q.producer_sleeping.load(std::memory_order_seq_cst)) {
     std::lock_guard cv_lock(q.cv_mutex);
     q.cv_space.notify_all();
+  }
+}
+
+// Re-execute the tape: the whole point of M0. The guest keeps running underneath - its bookkeeping commands still
+// execute (occlusion queries are how it decides visibility and dropping them parks it, which looks exactly like a
+// freeze; `Retire` is how the port's buffer pool is drained and dropping it leaks), while its Draw/Clear/Resolve/
+// Present commands are consumed *without execution* and the tape draws instead.
+//
+// Their sequence numbers are published so the game thread never waits for a frame it will not get. That is a
+// deliberate fiction and it is counted out loud: `live_skipped` says how many of the guest's own commands were
+// consumed while the picture came from the tape, so nothing measured in this mode can be read as "the guest's draws
+// ran".
+void RunReplay(VideoState &s, Queue &q, u64 &head, u64 tail) {
+  const u64 t0 = PerfNow();
+  u64 skipped = 0;
+  for (u64 h = head; h < tail; ++h) {
+    RenderCommand &c = q.slots[h & kQueueMask];
+    if (native::ReplayActionFor(tape::KindOf(c.type)) == native::ReplayAction::ExecuteLive) {
+      s.next_resolve = nullptr;
+      Execute(s, q, c);
+    } else {
+      if (c.seq)
+        PublishExecuted(q, c.seq);
+      ++skipped;
+    }
+  }
+  head = tail;
+  PublishHead(q, head);
+  tape::live_skipped += skipped;
+
+  // Execute in the recorded order (the live frame's own sort order is already in the tape). Nothing is re-derived:
+  // a reordering here would change the picture under an experiment that claims to change nothing.
+  s.next_resolve = nullptr;
+  u64 replayed = 0;
+  for (const auto &e : tape::Get().entries()) {
+    if (e.suppressed)
+      continue;
+    // const_cast, not a copy: the executors take the packet by reference and only read it, and the 13 KB draw packet
+    // is the reason the tape costs what it costs - copying it again here would double that.
+    RenderCommand &c = const_cast<RenderCommand &>(e.cmd);
+    switch (c.type) {
+    case RenderCommandType::Draw: ReplayDrawLocked(s, c.draw); break;
+    case RenderCommandType::Clear: ReplayClearLocked(s, c.clear); break;
+    case RenderCommandType::Resolve: ReplayResolveLocked(s, c.resolve); break;
+    case RenderCommandType::Present: PresentLocked(s, c.va); break;
+    default: break;
+    }
+    ++replayed;
+  }
+  s.next_resolve = nullptr;
+
+  tape::Get().stats().replays++;
+  tape::Get().stats().replay_us = static_cast<u64>((PerfNow() - t0) * PerfMsPerTick() * 1000.0);
+  if (!tape::replay_announced) {
+    tape::replay_announced = true;
+    EOT_INFO("[native] replay: {} commands re-executed per frame; the guest's own draws are consumed without "
+             "execution (kept alive by its queries/retires). fable2_native_replay=0 returns to the guest",
+             replayed);
+  }
+  if (++tape::replays_since_report >= 60) {
+    tape::replays_since_report = 0;
+    EOT_INFO("[native] replay: {} commands, {} us as the render thread saw it (includes the present's fence wait), "
+             "{} guest commands skipped this period, {} total",
+             replayed, tape::Get().stats().replay_us, tape::live_skipped - tape::skipped_at_last_report,
+             tape::live_skipped);
+    tape::skipped_at_last_report = tape::live_skipped;
   }
 }
 
@@ -390,6 +623,7 @@ void DepthPrerun(VideoState &s, Queue &q, u64 head) {
           ++left_out;
         continue;
       }
+      tape::NotePrerun();
       ReplayDrawLocked(s, c.draw);
       ++draws;
     }
@@ -458,6 +692,19 @@ void WorkerMain() {
     }
     if (q.stop.load(std::memory_order_acquire) || s.shutting_down.load(std::memory_order_acquire))
       break;
+    tape::ArmIfNeeded();
+    if (tape::replaying) {
+      std::lock_guard lock(s.mutex);
+      RunReplay(s, q, head, tail);
+      if (tape::replay_once) {
+        tape::replay_once = false;
+        tape::replaying = false;
+        EOT_INFO("[native] one-shot replay done in {} us, back to the guest (the tape's host data is only valid until "
+                 "the next captured frame; durable replay needs the tape to own its bytes)",
+                 tape::Get().stats().replay_us);
+      }
+      continue;
+    }
     u64 avail = tail - head;
     u32 run = GatherSortRun(q, head, avail, sort_keys);
     if (run && run == avail && run < kSortWindow) {
