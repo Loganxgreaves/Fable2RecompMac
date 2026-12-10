@@ -801,6 +801,20 @@ void LogPerfLocked(VideoState &s) {
       // The attachment count is only valid at begin (it reads 0 at end), so a pass could not be matched
       // to its timing tag, which is recorded at begin. Keep the begin values.
       static u32 began_w = 0, began_h = 0, began_att = 0;
+      // This pass's ordinal within the guest frame: the same number the [pass-gpu] tag carries. It is counted here,
+      // at the top, so that `fable2_diag_pass_draws` and `fable2_diag_pass_gpu` can be joined - the two lines are
+      // useless apart, because "1120x768 att 2" is at least two different passes (measured 2026-12-10: 3.30 ms and
+      // 1.24 ms, and nothing in either line said which was which).
+      static u64 ordinal_frame = ~0ull;
+      static u32 ordinal = 0;
+      static u32 began_ordinal = 0;
+      if (ordinal_frame != state().guest_frames) {
+        ordinal_frame = state().guest_frames;
+        ordinal = 0;
+      }
+      const u32 this_ordinal = ordinal++;
+      if (begin)
+        began_ordinal = this_ordinal;
       // fable2_diag_pass_draws: one line per pass with the draws it holds. A pass with no
       // draws at a large size is a copy/clear, which is where the resolve bill hides.
       // A budget, because this logs every pass of every frame and a night street has 208 passes a frame:
@@ -835,7 +849,7 @@ void LogPerfLocked(VideoState &s) {
           const u32 ga = began_att ? began_att : attachments;
           const std::string key = std::format("{}x{} att {}", gw, gh, ga);
           ++pass_groups[key];
-          EOT_INFO("[passdraws] {}x{} att {} draws {}{}", gw, gh, ga, draws, hash_list);
+          EOT_INFO("[passdraws] {}x{} att {} #{} draws {}{}", gw, gh, ga, began_ordinal, draws, hash_list);
           if (pass_log_armed && state().guest_frames > pass_log_until && !pass_groups.empty()) {
             u64 total = 0;
             for (const auto &[k, n] : pass_groups)
@@ -884,21 +898,16 @@ void LogPerfLocked(VideoState &s) {
         // fable2_diag_pass_gpu: a timestamp at every pass begin of the timed
         // frames, averaged per pass (ordinal in the frame + size).
         if (begin && REXCVAR_GET(fable2_diag_pass_gpu) && GpuTimingDiagActive(state())) {
-          static u64 frame = ~0ull;
-          static u32 ordinal = 0;
-          if (frame != state().guest_frames) {
-            frame = state().guest_frames;
-            ordinal = 0;
-          }
           // The ordinal is in the tag so an expensive pass can be matched to the [passdraws] line for
           // the same pass (same order, same frame). Without it the profile says "1120x768 att 2" and
-          // nothing about which of the three same-sized passes that is.
+          // nothing about which of the three same-sized passes that is. Both come from the counter at the
+          // top of this function now, so the two lines cannot drift apart.
           GpuTimingDiagMark(state(), state().command_list,
-                            std::format("{}x{} att {} #{}", w, h, attachments, ordinal), true);
+                            std::format("{}x{} att {} #{}", w, h, attachments, this_ordinal), true);
           // The profile says pass #23 at 1120x768 with two attachments costs half the GPU. Capture the
           // stack for that pass and only that pass: the general rule below fills its cap with barrier
           // splits from the first frames and never reaches the expensive one.
-          if (ordinal == 23 && w == 1120 && h == 768) {
+          if (this_ordinal == 23 && w == 1120 && h == 768) {
             static int cap = 0;
             if (cap < 3) {
               ++cap;
@@ -909,7 +918,6 @@ void LogPerfLocked(VideoState &s) {
                 EOT_INFO("[culprit] {:#x}", reinterpret_cast<uintptr_t>(frames[i]));
             }
           }
-          ++ordinal;
         }
         return;
       }
