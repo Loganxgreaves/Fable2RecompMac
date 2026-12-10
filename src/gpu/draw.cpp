@@ -153,6 +153,9 @@ REXCVAR_DEFINE_BOOL(fable2_merge_probe, false, "Fable2",
                     "could not be combined. Costs about 1 ms a frame");
 REXCVAR_DEFINE_BOOL(fable2_sort_by_textures, false, "Fable2",
                     "Native renderer: include the texture set in the draw sort key, so draws needing the same textures end up adjacent and can be merged");
+REXCVAR_DEFINE_BOOL(fable2_diag_bind_ms, false, "Fable2",
+                    "Diagnostic: time the texture-bind slot loop's hit and miss paths separately (two timestamps a "
+                    "slot, ~0.2 ms a frame of its own)");
 REXCVAR_DEFINE_BOOL(fable2_bind_fastpath_log, false, "Fable2",
                     "Native renderer: log why each bind fast-path decision went the way it did");
 REXCVAR_DEFINE_BOOL(fable2_bind_fastpath, false, "Fable2",
@@ -2684,6 +2687,11 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
   for (u32 slot = 0; slot < 16; ++slot)
     s.draw_bound_textures[slot] = nullptr;
   bool copied_while_binding = false;
+  // fable2_diag_bind_ms: how much of the bind is the pixel-slot loop. Two timestamps a draw rather than two a slot -
+  // the first version took a timestamp per slot and thereby inflated the number it was measuring (14 000 calls a
+  // frame is more than the work being timed).
+  const bool time_bind = REXCVAR_GET(fable2_diag_bind_ms);
+  const u64 slots_t0 = time_bind ? PerfNow() : 0;
   for (u32 slot = 0; slot < 16; ++slot) {
     if (!(texture_mask & (1u << slot)))
       continue;
@@ -2939,6 +2947,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     if (biased_bits & 4)
       sc.sintTexcoords |= 1u << (16 + slot);
   }
+  if (time_bind)
+    s.perf.bind_slots_ms += static_cast<f64>(PerfNow() - slots_t0) * PerfMsPerTick();
   // Vertex shader texture fetches (fetch constants 16..19, the D3D vertex
   // samplers): Fable 2's terrain and water displace their vertices with them;
   // left unbound they read zero and the ground collapsed out of view.
@@ -4598,8 +4608,22 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     const u32 zfunc = (dc >> 4) & 7;
     const bool scene_draw = !pk.rectList && (dc & 2) &&
                             (zfunc == 1 || zfunc == 3 || zfunc == 4 || zfunc == 6);
+    const bool time_bind2 = REXCVAR_GET(fable2_diag_bind_ms);
+    const u64 call_t0 = time_bind2 ? PerfNow() : 0;
     BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr,
                             REXCVAR_GET(fable2_vertex_textures) || pk.tess_segments, pk, targets.scale);
+    if (time_bind2)
+      s.perf.bind_call_ms += static_cast<f64>(PerfNow() - call_t0) * PerfMsPerTick();
+    const u64 debug_t0 = time_bind2 ? PerfNow() : 0;
+    struct DebugScope {
+      VideoState &s;
+      u64 t0;
+      bool on;
+      ~DebugScope() {
+        if (on)
+          s.perf.bind_debug_ms += static_cast<f64>(PerfNow() - t0) * PerfMsPerTick();
+      }
+    } debug_scope{s, debug_t0, time_bind2};
     // Debug (dog lighting): "hash:first-last" logs that vertex or pixel shader's
     // float constants as the draw uploaded them (the guest's constant memory,
     // outside the packet's device window, has moved on by now) and the

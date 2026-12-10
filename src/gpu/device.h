@@ -76,6 +76,13 @@ struct PerfCounters {
   u32 index_bind_requests = 0, index_bind_calls = 0;
   u32 framebuffer_cache_hits = 0;
   u32 texture_bind_requests = 0, texture_bind_hits = 0;
+  // Where the bind time goes, split by the two paths through the slot loop. `bind` in the [perf] line is the total,
+  // and 7 600 slot visits a frame at 350 ns each is either "many cheap probes" or "few dear resolutions" - those
+  // need opposite fixes, so guessing here costs a build and a boot each way.
+  // `bind` in [perf] is a 200-line block, not one function. These three split it, so "bind is 4.5 ms" stops being a
+  // number nobody can act on: (a) the texture/sampler bind call, (b) the debug-constant logger, (c) everything else -
+  // the SharedConstants assembly and its memo compare/upload.
+  f64 bind_slots_ms = 0.0, bind_call_ms = 0.0, bind_debug_ms = 0.0;
   u32 pipeline_bind_calls = 0, viewport_bind_calls = 0, scissor_bind_calls = 0;
   u32 pipeline_bind_on_hit = 0;
   u32 stencil_ref_calls = 0;

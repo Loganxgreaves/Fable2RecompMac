@@ -801,6 +801,17 @@ void LogPerfLocked(VideoState &s) {
   {
     plume::g_lazyPassSwitch.store(REXCVAR_GET(fable2_lazy_render_pass), std::memory_order_relaxed);
     plume::g_barrierKeepsPass.store(REXCVAR_GET(fable2_barrier_keeps_pass), std::memory_order_relaxed);
+    if (n > 0 && p.bind_slots_ms > 0.0) {
+      // fable2_diag_bind_ms: `bind` is the whole function. The pixel-slot loop is timed separately, so what is left
+      // is visible instead of being assumed - the first attempt at this guessed "the slot cache probe", measured it,
+      // and found the loop to be a fifth of the total.
+      EOT_INFO("[bindms] bind {:.2f} = call {:.2f} + debug-log {:.2f} + rest {:.2f} | inside the call: pixel slots "
+               "{:.2f}, its other {:.2f} | {} slot visits, {} hits",
+               p.bind_ms / n, p.bind_call_ms / n, p.bind_debug_ms / n,
+               (p.bind_ms - p.bind_call_ms - p.bind_debug_ms) / n, p.bind_slots_ms / n,
+               (p.bind_call_ms - p.bind_slots_ms) / n, static_cast<u64>(p.texture_bind_requests / n),
+               static_cast<u64>(p.texture_bind_hits / n));
+    }
     {
       const u64 begins = plume::g_passBegins.exchange(0), big = plume::g_bigPassBegins.exchange(0);
       const u64 deferred = plume::g_clearsDeferred.exchange(0), at_load = plume::g_clearsAtLoad.exchange(0),
