@@ -56,6 +56,11 @@
 #include "gpu/shaders/guest_shaders.h"
 #include "gpu/surfaces.h"
 #include "gpu/taa.h"
+#if defined(EOT_D3D12)
+#include "shaders/probe_ps.hlsl.dxil.h"
+#else
+#include "shaders/probe_ps.hlsl.spirv.h"
+#endif
 #include "gpu/trace.h"
 #include "gpu/vertex_layout.h"
 
@@ -76,6 +81,16 @@ REXCVAR_DEFINE_BOOL(fable2_pull_preswap, false, "Fable2", "Native renderer: vert
 REXCVAR_DEFINE_INT32(fable2_diag_passdraws_frames, 3, "Fable2",
                     "Diagnostic: how many frames fable2_diag_pass_draws logs individually before grouping "
                     "(it writes one line per pass, and a night street has 208 passes a frame)");
+REXCVAR_DEFINE_INT32(fable2_probe_clip, 0, "Fable2",
+                    "Diagnostic: project this many vertices of the probe draw and log their screen positions. Uses the "
+                    "GUEST's own vertex shader, so it assumes nothing about what the draw's matrices mean");
+REXCVAR_DEFINE_INT32(fable2_probe_pull, 0, "Fable2",
+                    "Diagnostic: allow probing vertex-pull draws, which have no vertex array to read a position from");
+REXCVAR_DEFINE_INT32(fable2_probe_indices, 0, "Fable2",
+                    "Diagnostic: only probe a draw with exactly this many indices (0 = any), so the same draw can be "
+                    "probed and then found again in a capture");
+REXCVAR_DEFINE_INT32(fable2_probe_after, 0, "Fable2",
+                    "Diagnostic: the Nth non-indexed draw to probe (skips the first N)");
 REXCVAR_DEFINE_BOOL(fable2_diag_pass_draws, false, "Fable2",
                     "Diagnostic: log every render pass with its size and how many draws it holds "
                     "(distinguishes a pass that draws from one that only copies or clears)");
@@ -1485,6 +1500,11 @@ u64 DrawSortKey(const DrawPacket &pk, u32 *depth_func) {
   return h ? h : 1;
 }
 
+// Diagnostic (defined further down, after the helpers it needs): project a draw's own vertices with the GUEST's vertex
+// shader and report where they land. Declared here so the anonymous-namespace draw path can call it.
+bool ProbeClipPositionsLocked(VideoState &s, const PipelineState &st, const DrawPacket &pk,
+                              u32 width, u32 height);
+
 namespace {
 
 // Pass 3 of the Bevy hybrid: the guest's own view-projection for this frame, mirrored to file scope so the scene
@@ -2617,8 +2637,26 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       now.slots[slot].lastResolve = gt != nullptr && gt->lastResolve;
     }
     const bindpolicy::Decision decision = bindpolicy::Decide(prev, now);
-    if (REXCVAR_GET(fable2_bind_fastpath_log))
-      EOT_INFO("[bindfast] {} reason {}", decision.Reuses() ? "reuse" : "probe", static_cast<int>(decision.reason));
+    const u32 reason = static_cast<u32>(decision.reason);
+    if (decision.Reuses())
+      s.perf.texture_bind_fastpath++;
+    else {
+      s.perf.bind_fastpath_probes++;
+      if (reason < 12)
+        s.perf.bind_fastpath_reason[reason]++;
+    }
+    // Capped: this used to print one line per draw, which at ~2 000 draws a frame is 120 000 lines a second - the
+    // same class of flood as [resolvevis] (689 MB in one session).
+    if (REXCVAR_GET(fable2_bind_fastpath_log)) {
+      static u32 logged = 0;
+      if (logged < 40) {
+        ++logged;
+        EOT_INFO("[bindfast] {} reason {}", decision.Reuses() ? "reuse" : "probe", reason);
+      } else if (logged == 40) {
+        ++logged;
+        EOT_INFO("[bindfast] 40 decisions logged; the rates are in [perf] as 'bf reuse/probes (rN)'");
+      }
+    }
     if (decision.Reuses()) {
       for (u32 slot = 0; slot < 16; ++slot) {
         if (!(texture_mask & (1u << slot)))
@@ -3755,6 +3793,12 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
       max_slot = S;
   pk.max_slot = max_slot;
   const u32 prefix_mask = (1u << (max_slot + 1)) - 1;
+  // Carried so the clip probe can read back the exact vertices this draw uses (guest memory, same frame).
+  for (u32 S = 0; S <= max_slot && S < 16; ++S) {
+    pk.stream_va[S] = streams[S].dataVa;
+    pk.stream_host[S] = streams[S].data;
+  }
+  pk.index_va = dev.U32(dev::kIndexBuffer);
   const bool need_zero = layout->needsSyntheticSlot || layout->streamMask != prefix_mask;
   if (need_zero && !UploadZeroBuffer(s, &pk.zero)) {
     Dropped("upload ring exhausted (zero buffer)", 0x600C);
@@ -3780,6 +3824,7 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
       continue;
     }
     const u64 first = u64(lo) * st_info.stride;
+    pk.stream_first[S] = first;
     u64 bytes = (u64(hi) - lo + 1) * st_info.stride;
     if (st_info.sizeBytes && first + bytes > st_info.sizeBytes) {
       if (first >= st_info.sizeBytes) {
@@ -4409,6 +4454,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     }
 
     vp = ComputeViewport(dev, targets, jitter_x, jitter_y);
+    if (REXCVAR_GET(fable2_probe_clip) > 0)
+      ProbeClipPositionsLocked(s, st, pk, static_cast<u32>(vp.vp.width), static_cast<u32>(vp.vp.height));
     // Debug (dog coat placement): draws into 512x512 colour targets.
     if (REXCVAR_GET(fable2_debug_hero_composite) && targets.colorCount && targets.width == 512 &&
         targets.height == 512) {
@@ -5295,11 +5342,22 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     if (want > 0 && !dumped) {
       // The per-draw camera is only set for "scene consumer" shaders, so it is usually absent. The registry mirror is
       // the guest's own view-projection for the frame-sized target, which is the one to render from.
-      if (g_scene_camera.valid) {
+      // A value that is not finite is not a camera, and saying `"hasCamera": true` beside a matrix holding 1e38 has
+      // already sent one analysis chasing a camera that was never there. The extraction reads a hardcoded address
+      // (taa::kViewProjectionVa) that is wrong for Fable 2, so this validates rather than trusts: a real view-projection
+      // has finite entries and a projection row of sane magnitude.
+      const auto plausible_vp = [](const float *m) {
+        for (int i = 0; i < 16; ++i) {
+          if (!std::isfinite(m[i]) || std::fabs(m[i]) > 1.0e6f)
+            return false;
+        }
+        return std::fabs(m[15]) > 1.0e-6f || std::fabs(m[3]) > 1.0e-6f;
+      };
+      if (g_scene_camera.valid && plausible_vp(g_scene_camera.vp)) {
         dump.hasCamera = true;
         for (int i = 0; i < 16; ++i)
           dump.camera[i] = g_scene_camera.vp[i];
-      } else if (!dump.hasCamera && pk.hasCameraVP) {
+      } else if (!dump.hasCamera && pk.hasCameraVP && plausible_vp(pk.cameraVP)) {
         dump.hasCamera = true;
         for (int i = 0; i < 16; ++i)
           dump.camera[i] = pk.cameraVP[i];
@@ -5403,6 +5461,11 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       r.index32 = pk.hasCached ? pk.cached.is32 : true;
       // If every stream could be rebased by the base vertex, the draw no longer needs one.
       r.baseVertex = pk.host_base_vertex;
+      // The viewport separates the player's pass from everything else; the camera gate above already reads these.
+      r.vportScaleX = dev.F32(dev::kVportXScale);
+      r.vportScaleY = dev.F32(dev::kVportYScale);
+      r.vportOffsetX = dev.F32(dev::kVportXOffset);
+      r.vportOffsetY = dev.F32(dev::kVportYOffset);
       const bool rebased = pk.host_base_vertex > 0;
       if (rebased)
         r.baseVertex = 0;
@@ -5729,10 +5792,6 @@ void ExecuteDraw(u32 device_va, u32 prim, GeometryPlan &geom,
   s.vs_float_constants_stale |= constants.vs;
   s.ps_float_constants_stale |= constants.ps;
   QueryNoteDraw(prim == kPrimRectList);
-  if (EmulateMemExportDraw(device_va, geom.indexed && !geom.indices.empty() ? geom.indices.data() : nullptr,
-                           static_cast<u32>(geom.indices.size()), geom.startVertex,
-                           geom.indexed ? 0u : geom.vertexCount))
-    return;
   // Fable 2: point lists are point sprites (weather particles); nothing writes
   // a point size yet and Metal leaves it undefined (screen-filling garbage).
   if (prim == 1) {
@@ -5818,9 +5877,343 @@ std::vector<std::pair<u64, u64>> TakePassDrawHashes() {
 
 u64 TakePassDrawCounter() { return g_draws_since_pass.exchange(0, std::memory_order_relaxed); }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// CLIP-POSITION PROBE (diagnostic).
+//
+// Why this exists: the guest composes model-to-clip on the CPU and hands the product to the vertex shader as c0..c3, so a
+// capture contains no camera to read - three offline formulations failed to recover one. This runs the guest's OWN vertex
+// shader for a handful of vertices of one draw, renders each as a single point into a small target whose fragment shader
+// writes [[position]], and copies the target back. The lit pixel IS where that vertex lands, so the result is a set of
+// (object vertex -> screen) correspondences that assume nothing about matrices, palettes or spaces.
+//
+// It is diagnostic only: armed by fable2_probe_clip, never touches the normal path.
+static std::unique_ptr<plume::RenderShader> g_probe_fs;
+
+bool ProbeClipPositionsLocked(VideoState &s, const PipelineState &st, const DrawPacket &pk,
+                                     u32 width, u32 height) {
+  const i32 want = REXCVAR_GET(fable2_probe_clip);
+  // Only the player's pass: fullscreen triangles and UI quads are frame-sized or tiny but they carry no scene geometry, and
+  // probing them wastes the one-shot. 512 px wide and at least 16 vertices is the scene's shape.
+  const i32 exact = REXCVAR_GET(fable2_probe_indices);
+  if (want <= 0 || !st.vs || width < 512 || pk.index_count < 256)
+    return false;   // only the player's frame pass, and only real scene geometry
+  if (exact > 0 && pk.index_count != static_cast<u32>(exact))
+    return false;   // a named draw, so the probes match a capture taken moments later
+  // A pull draw builds its vertices inside the vertex shader, so there is no array to read a position from. Pixels are still
+  // valid for it, but the correspondence needs both halves, so those draws are skipped unless asked for.
+  if (pk.vertex_pull_table != 0 && REXCVAR_GET(fable2_probe_pull) == 0)
+    return false;
+  static u32 seen = 0;
+  if (seen++ < static_cast<u32>(REXCVAR_GET(fable2_probe_after)))
+    return false;
+
+  if (!g_probe_fs) {
+    // Compiled from HLSL at build time by the same lane the host helper shaders use (dxc -> SPIR-V -> MSL). The runtime
+    // METAL format expects a compiled metallib, which is why a source string here failed.
+    g_probe_fs = s.device->createShader(EOT_SHADER_BLOB(probe_ps), "main", kHostShaderFormat);
+    if (!g_probe_fs) {
+      EOT_ERROR("[probe] fragment shader creation failed");
+      REXCVAR_SET(fable2_probe_clip, 0);
+      return false;
+    }
+  }
+
+  // The draw's own state, with only the fragment shader, topology, depth and target format changed.
+  PipelineState ps = st;
+  ps.ps = g_probe_fs.get();
+  ps.topology = plume::RenderPrimitiveTopology::POINT_LIST;
+  ps.depthEnable = false;
+  ps.depthWrite = false;
+  ps.stencilEnable = false;
+  ps.rtCount = 1;
+  ps.rtFormats[0] = plume::RenderFormat::R8G8B8A8_UNORM;
+  ps.dsFormat = plume::RenderFormat::UNKNOWN;
+  ps.sampleCount = 1;
+  ps.alphaToCoverage = false;
+  ps.blend[0] = plume::RenderBlendDesc();
+  auto pipeline = GetOrCreatePipeline(s, ps, false, PsoSource::Draw);
+  if (!pipeline) {
+    EOT_ERROR("[probe] pipeline build failed");
+    REXCVAR_SET(fable2_probe_clip, 0);
+    return false;
+  }
+
+  const u32 w = width, h = height;
+  if (w == 0 || h == 0)
+    return false;
+  plume::RenderTextureDesc td;
+  td.dimension = plume::RenderTextureDimension::TEXTURE_2D;
+  td.width = w; td.height = h; td.depth = 1; td.mipLevels = 1; td.arraySize = 1;
+  td.format = plume::RenderFormat::R8G8B8A8_UNORM;
+  td.flags = plume::RenderTextureFlag::RENDER_TARGET;
+  td.committed = true;
+  HostTexture target;
+  target.texture = CreateHostTexture(s.device.get(), td, "probe-target");
+  if (!target.texture) return false;
+  target.format = td.format; target.width = w; target.height = h; target.mipLevels = 1; target.renderable = true;
+  const plume::RenderTexture *colors[1] = {target.texture.get()};
+  plume::RenderFramebufferDesc fd(colors, 1);
+  auto fb = s.device->createFramebuffer(fd);
+  if (!fb) { ParkHostTexture(s, target); return false; }
+
+  const u64 row = ((static_cast<u64>(w) * 4 + 255) / 256) * 256;
+  auto readback = CreateHostBuffer(s.device.get(), plume::RenderBufferDesc::ReadbackBuffer(row * h), "probe-readback");
+  if (!readback) { ParkHostTexture(s, target); return false; }
+
+  EOT_INFO("[probe] draw verts={} indices={} vp={}x{} indexed={} index_va={:#x} pull={}",
+           pk.vertexCount, pk.index_count, w, h, pk.indexed, pk.index_va, pk.vertex_pull_table != 0);
+
+  // Which guest address actually holds this draw's vertices: the captured stream address is compared with the bytes a
+  // capture holds for the same draw, so the base becomes an address rather than a guess.
+  if (const plume::RenderInputElement *pel = [&]() -> const plume::RenderInputElement * {
+        for (const plume::RenderInputElement &el : st.layout->elements)
+          if (el.semanticName && std::strncmp(el.semanticName, "POSITION", 8) == 0) return &el;
+        return nullptr;
+      }()) {
+    const u32 sva = pk.stream_va[pel->slotIndex];
+    const u32 stride = st.strides[pel->slotIndex];
+    char hex[3 * 16 + 1] = {};
+    auto dump = [&](u32 va) {
+      const auto *b = eot::mem::at<u8>(va);
+      if (!b) { std::snprintf(hex, sizeof(hex), "<unmapped>"); return; }
+      for (int i = 0; i < 16; ++i) std::snprintf(hex + i * 3, 4, "%02x ", b[i]);
+    };
+    // Where the vertex bytes actually are. The host pointer is dumped as a 128-byte window so a capture's stream blob can be
+    // located inside it by comparison: whichever offset matches is the base the probe must read from.
+    const u8 *host = pk.stream_host[pel->slotIndex];
+    EOT_INFO("[probe]   stream_va={:#x} host={:p} stride={} index_va={:#x}", sva,
+             static_cast<const void *>(host), stride, pk.index_va);
+    if (host) {
+      for (int r = 0; r < 8; ++r) {
+        char row[3 * 16 + 1] = {};
+        for (int i = 0; i < 16; ++i) std::snprintf(row + i * 3, 4, "%02x ", host[r * 16 + i]);
+        EOT_INFO("[probe]   host+{:4d}: {}", r * 16, row);
+      }
+    }
+  }
+
+  const plume::RenderRect sc(0, 0, static_cast<i32>(w), static_cast<i32>(h));
+  const plume::RenderViewport probe_vp(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f);
+  const i32 steps = static_cast<i32>(pk.indexed ? pk.index_count : pk.vertexCount);
+  for (i32 k = 0; k < want && k < steps; ++k) {
+    if (!s.command_list_open) BeginCommandList(s);
+    if (!s.command_list_open) break;
+    auto *cmd = s.command_list;
+    TransitionLocked(s, target, plume::RenderTextureLayout::COLOR_WRITE);
+    cmd->setFramebuffer(fb.get());
+    cmd->setViewports(&probe_vp, 1);
+    cmd->setScissors(&sc, 1);
+    cmd->setPipeline(pipeline);
+    // The draw's own vertex buffers, bound here because the probe runs before the normal path does.
+    {
+      std::vector<plume::RenderVertexBufferView> views;
+      std::vector<plume::RenderInputSlot> slots;
+      for (u32 slot = 0; slot < 16; ++slot) {
+        if (!st.layout || !(st.layout->streamMask & (1u << slot))) continue;
+        views.push_back(pk.views[slot]);
+        slots.emplace_back(slot, st.strides[slot]);
+      }
+      if (!views.empty())
+        cmd->setVertexBuffers(slots.front().index, views.data(), static_cast<u32>(views.size()), slots.data());
+    }
+    cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+    if (pk.indexed) {
+      // One INDEX per pass: the point is the vertex that index names, so the correspondence is (index k -> pixel).
+      // Indices come from three different places depending on how the draw was captured; replicating only the simplest
+      // left every cached draw reading a buffer that does not hold its indices, which is why most probes drew nothing.
+      u32 first_index = static_cast<u32>(k);
+      if (pk.hasCached) {
+        const u32 elem = pk.cached.is32 ? 4u : 2u;
+        u64 capacity = 0;
+        plume::RenderBuffer *chunk = PoolResidentBuffer(s, index_pool(), pk.cached.buffer, pk.cached.offset,
+                                                        u64(pk.index_count) * elem, &capacity);
+        const u64 view_bytes = capacity ? capacity : pk.cached.offset + u64(pk.index_count) * elem;
+        plume::RenderIndexBufferView ib(
+            plume::RenderBufferReference(chunk, 0), static_cast<u32>(std::min<u64>(view_bytes, 0xFFFFFFFFu)),
+            pk.cached.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+        cmd->setIndexBuffer(&ib);
+        first_index += static_cast<u32>(pk.cached.offset / elem);
+      } else {
+        plume::RenderIndexBufferView ib(
+            plume::RenderBufferReference(pk.index_alloc.buffer, pk.index_alloc.offset), pk.index_count * 4,
+            plume::RenderFormat::R32_UINT);
+        cmd->setIndexBuffer(&ib);
+      }
+      cmd->drawIndexedInstanced(1, 1, first_index, pk.host_base_vertex, 0);
+    } else {
+      cmd->drawInstanced(1, 1, static_cast<u32>(k + pk.host_base_vertex), 0);
+    }
+    TransitionLocked(s, target, plume::RenderTextureLayout::COPY_SOURCE);
+    {
+      const plume::RenderBox box(0, 0, static_cast<i32>(w), static_cast<i32>(h), 0, 1);
+      cmd->copyTextureRegion(
+          plume::RenderTextureCopyLocation::PlacedFootprint(readback.get(), target.format, w, h, 1, w, 0),
+          plume::RenderTextureCopyLocation::Subresource(target.texture.get(), 0, 0), 0, 0, 0, &box);
+    }
+    s.bound_pipeline = nullptr;
+    s.bound_framebuffer = nullptr;
+    const u32 cur = s.recording_slot();
+    SubmitOpenListLocked(s);
+    s.queue->waitForCommandFence(s.fences[cur].get());
+    NoteQueueDrainedLocked(s);
+    s.command_list_submitted[cur] = false;
+    if (const auto *px = static_cast<const u8 *>(readback->map())) {
+      i32 bx = -1, by = -1; u32 best = 0;
+      for (u32 y = 0; y < h; ++y)
+        for (u32 x = 0; x < w; ++x) {
+          const u64 o = y * row + u64(x) * 4;
+          const u32 a = px[o + 3];
+          if (a > best) { best = a; bx = static_cast<i32>(x); by = static_cast<i32>(y); }
+        }
+      // The vertex this index names, read from guest memory in the SAME frame - no capture matching, so no race.
+      float obj[3] = {0, 0, 0};
+      bool have_obj = false;
+      u32 probe_vi = static_cast<u32>(k);
+      {
+        u32 vi = static_cast<u32>(k);
+        if (pk.indexed) {
+          std::vector<u32> one;
+          if (ReadGuestIndices(pk.index_va, static_cast<u32>(k), 1, one) && !one.empty())
+            vi = one[0];
+        } else {
+          vi = static_cast<u32>(k) + static_cast<u32>(std::max<i32>(pk.host_base_vertex, 0));
+        }
+        for (const plume::RenderInputElement &el : st.layout->elements) {
+          if (!el.semanticName || std::strncmp(el.semanticName, "POSITION", 8) != 0) continue;
+          const u8 *base = pk.stream_host[el.slotIndex];
+          if (!base) break;
+          const u32 stride = st.strides[el.slotIndex];
+          const u8 *p = base + pk.stream_first[el.slotIndex] + u64(vi) * stride + el.alignedByteOffset;
+          if (el.format == plume::RenderFormat::R16G16B16A16_FLOAT) {
+            const auto *h = reinterpret_cast<const uint16_t *>(p);
+            auto half = [](uint16_t b) {
+              const u32 s = (b >> 15) & 1, e = (b >> 10) & 0x1F, f = b & 0x3FF;
+              const float sign = s ? -1.0f : 1.0f;
+              if (e == 0) return sign * std::ldexp(static_cast<float>(f), -24);
+              if (e == 31) return sign * (f ? NAN : INFINITY);
+              return sign * std::ldexp(static_cast<float>(f | 0x400), static_cast<int>(e) - 25);
+            };
+            obj[0] = half(h[0]); obj[1] = half(h[1]); obj[2] = half(h[2]);
+            have_obj = true;
+          } else if (el.format == plume::RenderFormat::R32G32B32_FLOAT) {
+            const auto *w = reinterpret_cast<const float *>(p);
+            obj[0] = w[0]; obj[1] = w[1]; obj[2] = w[2];
+            have_obj = true;
+          }
+          break;
+        }
+        probe_vi = vi;
+      }
+      if (best > 0) {
+        const u64 o = u64(by) * row + u64(bx) * 4;
+        i32 lit = 0;
+        for (u32 y = 0; y < h; ++y)
+          for (u32 x = 0; x < w; ++x)
+            if (px[y * row + u64(x) * 4 + 3]) ++lit;
+        if (have_obj) {
+          EOT_INFO("[probe] index {} -> vertex {} -> pixel ({}, {}) obj ({:.5f}, {:.5f}, {:.5f})",
+                   k, probe_vi, bx, by, obj[0], obj[1], obj[2]);
+        }
+        else
+          EOT_INFO("[probe] index {} -> vertex {} -> pixel ({}, {})", k, probe_vi, bx, by);
+      } else {
+        EOT_INFO("[probe] vertex {} -> nothing drawn (outside the viewport or clipped)", k);
+      }
+      readback->unmap();
+    }
+    BeginCommandList(s);
+  }
+  ParkHostTexture(s, target);
+  ParkBuffer(s, std::move(readback));
+  REXCVAR_SET(fable2_probe_clip, 0);   // one shot
+  return true;
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// GUEST CAMERA (diagnostic).
+//
+// RTA's host bridge resolves the guest camera through a chain proven in IDA (upstream-repo/Fable2/src/hostbridge,
+// resolve_camera_manager / resolve_camera_pair): 0x83496AB8 -> mode, mode+0x0C -> game, game+0x9C -> a container of
+// 12-byte entries keyed 1 (2 when the split-screen bytes are set), entry+4 -> player, player+4 -> view, view+4 ->
+// manager, and the live camera block at manager+0x90. Its layout is 0x38 bytes: position +0x00, up +0x10, forward
+// +0x20 (each in 16-byte lanes), horizontal FOV +0x30, snap byte +0x34. World basis is right-handed with X right,
+// Y forward, Z up.
+//
+// This is the camera the port has never had: the address it used to read (taa::kViewProjectionVa) is wrong for this
+// title, while this chain is RTA's own and is what drives Godot's camera when RTA runs.
+REXCVAR_DEFINE_INT32(fable2_log_camera, 0, "Fable2",
+                     "Diagnostic: log the guest camera once a second (position, up, forward, horizontal FOV)");
+
+static void LogGuestCamera() {
+  static u64 last_tick = 0;
+  const u64 now = PerfNow();
+  if (last_tick && PerfMsPerTick() * static_cast<f64>(now - last_tick) < 1000.0) return;
+  last_tick = now;
+
+  const auto word = [](u32 at) -> u32 {
+    const auto *p = eot::mem::at<eot::be<u32>>(at);
+    return p ? static_cast<u32>(*p) : 0u;
+  };
+  const auto byte = [](u32 at) -> u8 {
+    const auto *p = eot::mem::at<u8>(at);
+    return p ? *p : 0u;
+  };
+  // RTA's documented layout, read correctly: 16-BYTE LANES whose xyz are packed at the start of each lane. Measured against
+  // two wrong readings - a 16-byte stride over components gave pos=(127.684,-0.179,-0.965), up=(-0.179,-0.965,1.309), and
+  // packed 12-byte bases gave up=(0.000,-0.179,0.035). With the lanes at +0x00/+0x10/+0x20 and the components 4 bytes apart,
+  // up comes out as (-0.179, 0.035, 0.983), which is unit length and, in a Z-up world, points up.
+  const auto vec = [&](u32 at, float out[3]) {
+    for (int i = 0; i < 3; ++i) {
+      const auto *p = eot::mem::at<eot::be<float>>(at + u32(i) * 4u);
+      out[i] = p ? static_cast<float>(*p) : 0.0f;
+    }
+  };
+  const auto plausible = [](u32 p) { return p >= 0x10000u && p < 0xC0000000u; };
+
+  const u32 mode = word(0x83496AB8u);
+  if (!plausible(mode)) { EOT_INFO("[camera] no mode pointer"); return; }
+  const u32 game = word(mode + 0x0Cu);
+  if (!plausible(game)) { EOT_INFO("[camera] no game pointer"); return; }
+
+  u32 key = 1u;
+  const u32 split = word(game + 0x8Cu);
+  if (plausible(split) && byte(split + 0x34u) != 0 && byte(split + 0x36u) != 0) key = 2u;
+
+  const u32 container = word(game + 0x9Cu);
+  if (!plausible(container)) { EOT_INFO("[camera] no container"); return; }
+  const u32 begin = word(container + 0x08u), end = word(container + 0x0Cu);
+  if (!plausible(begin) || end <= begin || (end - begin) > 0x1000u) { EOT_INFO("[camera] bad entry range"); return; }
+
+  u32 manager = 0;
+  for (u32 entry = begin; entry + 12u <= end; entry += 12u) {
+    if (word(entry) != key) continue;
+    const u32 player = word(entry + 4u);
+    if (!plausible(player)) break;
+    const u32 view = word(player + 4u);
+    if (!plausible(view)) break;
+    manager = word(view + 4u);
+    break;
+  }
+  if (!plausible(manager)) { EOT_INFO("[camera] key {} not found in the container", key); return; }
+
+  const u32 live = manager + 0x90u;
+  float pos[3], up[3], fwd[3];
+  vec(live + 0x00u, pos);    // 16-byte lane, xyz packed at its start
+  vec(live + 0x10u, up);
+  vec(live + 0x20u, fwd);
+  const auto *hf = eot::mem::at<eot::be<float>>(live + 0x30u);
+  const float hfov = hf ? static_cast<float>(*hf) : 0.0f;
+  EOT_INFO("[camera] pos=({:.3f},{:.3f},{:.3f}) up=({:.3f},{:.3f},{:.3f}) fwd=({:.3f},{:.3f},{:.3f}) hfov={:.4f}",
+           pos[0], pos[1], pos[2], up[0], up[1], up[2], fwd[0], fwd[1], fwd[2], hfov);
+}
+
 void ReplayDrawLocked(VideoState &s, const DrawPacket &pk) {
   if (!s.ready)
     return;
+  if (REXCVAR_GET(fable2_log_camera))
+    LogGuestCamera();
   g_draws_since_pass.fetch_add(1, std::memory_order_relaxed);
   if (REXCVAR_QUERY(bool, fable2_diag_pass_draws)) {
     std::lock_guard lock(g_pass_hashes_mutex);

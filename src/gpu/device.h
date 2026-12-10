@@ -106,6 +106,11 @@ struct PerfCounters {
   u32 resolve_transfers = 0;
   u32 resolve_noops = 0;
   u32 texture_bind_fastpath = 0;  // binds served from the previous draw's binding
+  // Why the bind fast path refused, by bindpolicy::Reason. Counted rather than logged: the log form prints per draw
+  // (2 000 lines a frame), and "the fast path never fires" and "it fires and buys nothing" need different fixes, so
+  // the rate is the number that has to be visible in the [perf] line.
+  u32 bind_fastpath_probes = 0;
+  u32 bind_fastpath_reason[12] = {};
   u32 depth_derive_skipped = 0;   // depth twins not re-derived because the surface had not changed
   // Measure-only: how many adjacent draws the merge policy would combine. No behaviour depends on these.
   u32 merge_pairs = 0, merge_would = 0, merge_draws_folded = 0;

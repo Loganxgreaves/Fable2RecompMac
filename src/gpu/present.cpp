@@ -48,6 +48,23 @@
 #include "gpu/patches/aspect_ratio.h"
 #include "gpu/pipeline/pipeline_cache.h"
 #include "gpu/settings.h"
+
+namespace {
+
+// The most common reason the bind fast path refused, as a number the [perf] line can print. The enum is
+// bindpolicy::Reason; only the interesting ones get a letter. Purely arithmetic - it must stay cheap enough for a
+// line that prints once a second.
+u32 top_bind_reason(const eot::gpu::PerfCounters &p) {
+  u32 best = 0, best_n = 0;
+  for (u32 i = 1; i < 12; ++i)
+    if (p.bind_fastpath_reason[i] > best_n) {
+      best_n = p.bind_fastpath_reason[i];
+      best = i;
+    }
+  return best;
+}
+
+}  // namespace
 #include "gpu/shaders/guest_shaders.h"
 #include "gpu/surfaces.h"
 #include "gpu/taa.h"
@@ -728,7 +745,7 @@ void LogPerfLocked(VideoState &s) {
   if (REXCVAR_QUERY(bool, fable2_shader_histogram))
     DumpShaderHistogramAndReset();
   EOT_INFO("[perf] {} frames, {:.2f} ms/frame wall (p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f}) | cpu ms/frame: game {:.2f} capture {:.2f} wait {:.2f} idle {:.2f} draw {:.2f} ({} draws, {} noop; "
-            "setup {:.2f} tgt {:.2f} psolk {:.2f} ({} memo, {} hot) streams {:.2f} [vtxcopy {:.2f}] const {:.2f} [float {:.2f} bind {:.2f}, {} file hits, {} mask-fast, {} mask-miss] rec {:.2f} [state {:.2f} vbind {:.2f}]; idx {:.2f} outside) resolve {:.2f} ({}; {} copies, {} handed, {} noop, {} dead, {} skipped, {} refresh, {} twin, {:.1f} alias deferred, {:.2f} alias copied; mirror {:.2f} fb {:.2f} bind {:.2f} alias {:.2f} msaa {:.2f}) upload {:.2f} ({}) link "
+            "setup {:.2f} tgt {:.2f} psolk {:.2f} ({} memo, {} hot) streams {:.2f} [vtxcopy {:.2f}] const {:.2f} [float {:.2f} bind {:.2f}, {} file hits, {} mask-fast, {} mask-miss, bf {}/{} r{}] rec {:.2f} [state {:.2f} vbind {:.2f}]; idx {:.2f} outside) resolve {:.2f} ({}; {} copies, {} handed, {} noop, {} dead, {} skipped, {} refresh, {} twin, {:.1f} alias deferred, {:.2f} alias copied; mirror {:.2f} fb {:.2f} bind {:.2f} alias {:.2f} msaa {:.2f}) upload {:.2f} ({}) link "
             "{:.2f} ({}) pso {:.2f} ({}) | guest d3d {:.2f} ({} calls) winmiss {} (@{:#x}) | idxcache hit {} miss {} evict {} vtxcache hit {} miss {} vram {}/{} "
             "| hostbind/f vb {:.1f}/{:.1f} (1s {:.1f}) ib {:.1f}/{:.1f} fb reuse {:.1f} tgtmemo {:.1f} (miss g{:.0f} w{:.0f} s{:.0f}) sorted {:.0f}/{:.0f} merge {:.0f}/{:.0f} (no: pipe {:.0f} tgt {:.0f} bnd {:.0f} idx {:.0f} cst {:.0f}) tex hit {:.1f}/{:.1f} pso/vp/sc/st {:.1f} (hit {:.1f})/{:.1f}/{:.1f}/{:.1f} barrier {:.1f}/{:.1f} "
             "| present acquire {:.2f} blit {:.2f} submit {:.2f} fence {:.2f} house {:.2f} pace {:.2f} | KB/frame vtx {} "
@@ -739,7 +756,8 @@ void LogPerfLocked(VideoState &s) {
             p.pso_lookup_ms / n, p.replay_memo_hits / p.frames, p.pipeline_hot_hits / p.frames, p.stream_ms / n,
             p.vertex_copy_ms / n, p.const_ms / n + p.const_float_ms / n,
             p.const_float_ms / n, p.bind_ms / n, p.const_file_hits / p.frames, p.const_file_clean_hits / p.frames,
-            p.const_file_mask_misses,
+            p.const_file_mask_misses, p.texture_bind_fastpath / p.frames, p.bind_fastpath_probes / p.frames,
+            top_bind_reason(p),
             p.record_ms / n + p.rec_state_ms / n + p.rec_bind_ms / n, p.rec_state_ms / n, p.rec_bind_ms / n, p.index_ms / n, p.resolve_ms / n, p.resolves / p.frames, p.resolve_copies / p.frames, p.resolve_transfers / p.frames, p.resolve_noops / p.frames, p.dead_resolves / p.frames, p.skipped_resolves / p.frames, p.resolve_refreshes / p.frames,
             p.surface_transfers / p.frames, static_cast<f64>(p.alias_deferred) / p.frames, static_cast<f64>(p.alias_copies) / p.frames, p.resolve_mirror_ms / n, p.resolve_fb_ms / n,
             p.resolve_bind_ms / n, p.alias_scan_ms / n, p.msaa_scan_ms / n, p.upload_ms / n,
