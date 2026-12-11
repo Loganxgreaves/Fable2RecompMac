@@ -115,6 +115,10 @@ REXCVAR_DEFINE_BOOL(fable2_diag_shadow_seq, false, "Fable2", "Diagnostic: log on
 REXCVAR_DEFINE_BOOL(fable2_diag_shadow_mask, false, "Fable2", "Diagnostic: whether the shadow mask samples this frame's shadow maps");
 REXCVAR_DEFINE_STRING(fable2_debug_shadow_skip_vs, "", "Fable2", "Debug: vertex shader hashes not drawn into shadow maps");
 REXCVAR_DEFINE_BOOL(fable2_debug_shadow_skip_tess, false, "Fable2", "Debug: landscape patches are not drawn into shadow maps");
+REXCVAR_DEFINE_STRING(fable2_debug_only_vs, "", "Fable2",
+                      "Debug: draw only these vertex shader hashes (comma list, empty = all). Answers \"what does this "
+                      "draw actually paint?\" - the question a captured draw list cannot answer, because a generated "
+                      "surface and a modelled one look identical in it.");
 REXCVAR_DEFINE_INT32(fable2_dump_shadow_maps, 0, "Fable2", "Debug: every N frames, dump the shadow maps the shadow mask samples (with fable2_diag_shadow_mask)");
 REXCVAR_DEFINE_BOOL(fable2_debug_7e3_no_alpha, false, "Fable2", "Debug: no alpha writes to k_2_10_10_10_FLOAT targets");
 REXCVAR_DEFINE_BOOL(fable2_diag_7e3, false, "Fable2", "Diagnostic: blend use of k_2_10_10_10_FLOAT targets' alpha");
@@ -3330,6 +3334,17 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
       vs = RegisterGuestShader(s, vs_va, false);
     slc.vs_va = vs_va;
     slc.vs = vs;
+  }
+  {
+    const std::string only = REXCVAR_GET(fable2_debug_only_vs);
+    if (!only.empty() && vs && !DrawMatchesList(only, vs->hash, 0)) {
+      static u32 skipped = 0;
+      ++skipped;
+      u32 n;
+      if (DiagShouldLog(0x6122, &n))
+        EOT_INFO("[only-vs] skipped {} draws this run; drawing only {}", skipped, only);
+      return false;
+    }
   }
   GuestShader *ps = slc.ps_va == ps_va && slc.ps ? slc.ps : nullptr;
   if (!ps) {
