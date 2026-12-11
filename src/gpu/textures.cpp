@@ -75,6 +75,15 @@ UnlockTable &unlocks() {
   return t;
 }
 
+// GEOMETRY CENSUS: every resource the game has written (this table) versus every resource a draw has read (draw.cpp).
+// The question it answers is the one that decides whether per-level geometry extraction is one hook away or a week:
+// how many resources exist at level load that no frame's draw ever references?
+u32 UnlockedCountInternal() {
+  auto &u = unlocks();
+  std::lock_guard lock(u.mutex);
+  return static_cast<u32>(u.seq.size());
+}
+
 std::unordered_map<u32, TextureInfo> &infos() {
   static std::unordered_map<u32, TextureInfo> m;
   return m;
@@ -664,6 +673,14 @@ void PreloadAnnouncedTextures(VideoState &s, f64 budget_ms) {
     PrepareTextureForSampling(s, *t);
     s.perf.uploads_preloaded += s.perf.uploads - before;
   }
+}
+
+u32 UnlockedResourceCount() { return UnlockedCountInternal(); }
+
+u32 GuestTextureCount() {
+  auto &s = state();
+  std::lock_guard lock(s.mutex);
+  return static_cast<u32>(s.textures.size());
 }
 
 void NotifyResourceUnlocked(u32 resource_va) {

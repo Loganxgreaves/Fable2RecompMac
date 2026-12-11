@@ -114,6 +114,10 @@ REXCVAR_DEFINE_BOOL(fable2_debug_skip_bake_chains, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_diag_shadow_seq, false, "Fable2", "Diagnostic: log one frame's shadow-pass draws in order with their pixel shaders");
 REXCVAR_DEFINE_BOOL(fable2_diag_shadow_mask, false, "Fable2", "Diagnostic: whether the shadow mask samples this frame's shadow maps");
 REXCVAR_DEFINE_STRING(fable2_debug_shadow_skip_vs, "", "Fable2", "Debug: vertex shader hashes not drawn into shadow maps");
+REXCVAR_DEFINE_BOOL(fable2_geom_census, false, "Fable2",
+                    "Diagnostic: report how many resources the game has written versus how many a draw has read. The gap "
+                    "is the geometry that exists at level load and is never drawn - the question that decides whether the "
+                    "world can be extracted once per level instead of once per room.");
 REXCVAR_DEFINE_BOOL(fable2_debug_shadow_skip_tess, false, "Fable2", "Debug: landscape patches are not drawn into shadow maps");
 REXCVAR_DEFINE_STRING(fable2_debug_skip_vs, "", "Fable2",
                       "Debug: do not draw these vertex shader hashes (comma list). The inverse of fable2_debug_only_vs and "
@@ -899,9 +903,21 @@ struct GeometryPlan {
   u32 tessSegments = 0, tessFirstPatch = 0;  // patch grid (vertex shader gets patch, u, v)
 };
 
+// GEOMETRY CENSUS, drawn side: every vertex/index resource a draw has read since launch. Paired with
+// UnlockedResourceCount() this answers whether the level's static geometry exists at load even when nothing draws it.
+std::unordered_set<u32> g_drawn_geom;
+
+// CAPTURE DEDUPE. A frame copies every stream of every draw, and most draws share their vertex buffers with dozens of
+// others, so the same bytes are written over and over: one Bowerstone frame was 89 MB with 1846 draws. Keyed by the
+// guest resource (host base pointer and byte count), each distinct buffer is written to the blob once and every later
+// draw points at the same offset. Cleared when a capture starts, so nothing carries across files.
+std::unordered_map<u64, std::pair<u64, u64>> g_blob_dedup;
+u64 g_blob_saved = 0;
+
 bool ReadGuestIndices(u32 ib_va, u32 start_index, u32 count, std::vector<u32> &out) {
   if (!ib_va || !count)
     return false;
+  g_drawn_geom.insert(ib_va);
   const u32 common = mem::load<u32>(ib_va + obj::kCommon);
   const u32 base = mem::load<u32>(ib_va + obj::kBufferFetch0);
   const u32 size = mem::load<u32>(ib_va + obj::kBufferFetch1);
@@ -1022,6 +1038,8 @@ bool ReadStream(DeviceView dev, u32 stream, StreamInfo &out, u32 fallback_stride
   out.sizeBytes = ((d1 >> 2) & 0xFFFFFF) * 4u;
   out.dataVa = d0 & ~3u;
   out.objectVa = dev.U32(dev::kStreamObject0 + 4 * stream);
+  g_drawn_geom.insert(out.objectVa);
+  g_drawn_geom.insert(out.dataVa);
   return out.data != nullptr;
 }
 
@@ -3340,6 +3358,20 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
     slc.vs_va = vs_va;
     slc.vs = vs;
   }
+  if (REXCVAR_GET(fable2_geom_census)) {
+    static bool reported = false;
+    u32 n;
+    // Once per second at most: this is a census, not a per-draw trace.
+    if (!reported || DiagShouldLog(0x6130, &n)) {
+      reported = true;
+      const u32 exist = UnlockedResourceCount();
+      const u32 drawn = static_cast<u32>(g_drawn_geom.size());
+      const u32 textures = GuestTextureCount();
+      const u32 geometry = exist > textures ? exist - textures : 0;
+      EOT_INFO("[census] written {} (textures {} / non-texture {}) | read by a draw {} | undrawn geometry {}",
+               exist, textures, geometry, drawn, geometry > drawn ? geometry - drawn : 0);
+    }
+  }
   {
     const std::string skip = REXCVAR_GET(fable2_debug_skip_vs);
     if (!skip.empty() && vs && DrawMatchesList(skip, vs->hash, 0)) {
@@ -5386,6 +5418,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     } else if (!dumped) {
       if (dump_frame == 0) {
         dump = SceneDumpFrame{};
+        g_blob_dedup.clear();
+        g_blob_saved = 0;
         dump_frame = s.guest_frames;
         dump.frame = static_cast<u32>(s.guest_frames);
         dump.hasCamera = pk.hasCameraVP;
@@ -5416,7 +5450,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         } else if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
-          EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
+          EOT_INFO("[scenedump] dedupe: {} distinct buffers written, {} bytes saved by sharing",
+                 g_blob_dedup.size(), g_blob_saved);
+        EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
                    "zero-size {}",
                    dump.frame, dump.draws.size(), total_verts, dump_no_base, dump_zero_size);
           EOT_INFO("[scenedump] pull sites: ok {}, bad fetch {}, no source {}, no shader layout {}, from packet {}; "
@@ -5642,9 +5678,17 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         AlignSceneBlob(dump.blob);
         if (base_byte + size > (pk.views[i].size ? pk.views[i].size : base_byte + size))
           base_byte = 0;  // the rebase does not fit the view: keep the original base
-        r.streams[i].blobOffset = dump.blob.size();
-        r.streams[i].blobSize = size;
-        dump.blob.insert(dump.blob.end(), base + offset + base_byte, base + offset + base_byte + size);
+        const u64 key = (u64(reinterpret_cast<uintptr_t>(base)) * 1000003ull) ^ (size * 31ull) ^ (base_byte << 7);
+        if (auto it = g_blob_dedup.find(key); it != g_blob_dedup.end()) {
+          r.streams[i].blobOffset = it->second.first;
+          r.streams[i].blobSize = it->second.second;
+          g_blob_saved += size;
+        } else {
+          r.streams[i].blobOffset = dump.blob.size();
+          r.streams[i].blobSize = size;
+          dump.blob.insert(dump.blob.end(), base + offset + base_byte, base + offset + base_byte + size);
+          g_blob_dedup.emplace(key, std::make_pair(r.streams[i].blobOffset, size));
+        }
       }
       // The uploaded constant blocks: the per-draw transforms live here, and there is no other way for a consumer to
       // see them. Small (a few KB a draw).
@@ -5671,10 +5715,19 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           r.index32 = true;
         }
         if (src && count && count <= (1u << 21)) {
-          AlignSceneBlob(dump.blob);
-        r.indexBlobOffset = dump.blob.size();
-          r.indexBlobSize = count * elem;
-          dump.blob.insert(dump.blob.end(), src, src + count * elem);
+          const u64 ibytes = count * elem;
+          const u64 ikey = (u64(reinterpret_cast<uintptr_t>(src)) * 1000003ull) ^ (ibytes * 31ull) ^ 0x9E37ull;
+          if (auto it = g_blob_dedup.find(ikey); it != g_blob_dedup.end()) {
+            r.indexBlobOffset = it->second.first;
+            r.indexBlobSize = it->second.second;
+            g_blob_saved += ibytes;
+          } else {
+            AlignSceneBlob(dump.blob);
+            r.indexBlobOffset = dump.blob.size();
+            r.indexBlobSize = ibytes;
+            dump.blob.insert(dump.blob.end(), src, src + ibytes);
+            g_blob_dedup.emplace(ikey, std::make_pair(r.indexBlobOffset, ibytes));
+          }
         }
       }
       // Draws with no bound layout object: synthesise one from the D3D vertex declaration plus the stream strides.

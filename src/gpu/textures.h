@@ -50,6 +50,10 @@ void PreloadAnnouncedTextures(VideoState &s, f64 budget_ms);
 plume::RenderFramebuffer *GetMipFramebuffer(VideoState &s, GuestTexture &t, u32 mip);
 
 void NotifyResourceUnlocked(u32 resource_va);
+/// Number of distinct resources the game has written since launch (the geometry census's "exists" side).
+u32 UnlockedResourceCount();
+/// Number of guest textures currently known - the part of the written set that is not geometry.
+u32 GuestTextureCount();
 void NotifyResourceUnlockedLocked(VideoState &s, u32 resource_va);
 u64 ResourceUnlockSeq(u32 resource_va);
 
