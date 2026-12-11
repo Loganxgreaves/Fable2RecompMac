@@ -16,6 +16,7 @@
 #include <atomic>
 #include <filesystem>
 #include <string_view>
+#include <cstdlib>
 
 #include <rex/graphics/pipeline/texture/conversion.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -84,17 +85,41 @@ UnlockTable &unlocks() {
 // RESOURCE CAPTURE. The level is resident at load (measured: 5402 resources written, +12 across minutes of standing
 // still), so the wanted instrument is the resources rather than frames from viewpoints. Reading them at unlock time is
 // what makes it cheap: the game has just written those bytes through the port, so the page is mapped and the cost is a
-// memcpy. Sweeping the unlock table later is not the same thing and does not work - reading 5000 arbitrary guest VAs
-// faults every untouched page, and the port maps guest memory from a signal handler, so the render thread sat in
-// _sigtramp (measured: 1296 of 1441 samples) within seconds.
+// copy.
+//
+// The first version accumulated the whole level in memory and stopped at a 512 MB cap - which one Bowerstone load nearly
+// reached (508.6 MB stored of 587.9 MB written), so the cap, not the level, was about to be the limit. Bytes now go
+// straight to disk and only the index stays resident. Identity is content: a 128-bit hash proposes a match, and a
+// pread + memcmp of the stored bytes decides it, so dedupe costs no memory and cannot merge two different buffers.
 std::atomic<bool> g_res_capture{false};
 std::mutex g_res_mutex;
-std::vector<u8> g_res_blob;
-std::unordered_map<u64, std::vector<std::pair<u64, u64>>> g_res_seen;  // content hash -> [(offset, size)]
+std::unordered_map<u64, std::vector<std::pair<u64, u64>>> g_res_seen;  // hash -> [(offset, size)]
 std::vector<std::pair<u32, std::pair<u64, u64>>> g_res_index;          // [(va, (offset, size))]
 std::atomic<u64> g_res_written_bytes{0};
+std::atomic<u64> g_res_stored_bytes{0};
 std::atomic<bool> g_res_overflow{false};
-constexpr u64 kResCapBytes = 512ull << 20;  // bounded: a capture may not take the machine into swap
+std::FILE *g_res_file = nullptr;
+// A capture is the level, not everything the game ever writes. Measured on one Bowerstone load: 431 MB stored by the
+// time the world was up, then 1 512 MB a minute later - the extra is post-load transient geometry that is regenerated
+// every frame and is not part of any level. The cap stops the capture there; FABLE2_RESOURCE_DUMP_MAX_MB overrides it.
+u64 ResCapBytes() {
+  static const u64 cap = [] {
+    const char *e = std::getenv("FABLE2_RESOURCE_DUMP_MAX_MB");
+    return e ? u64(std::strtoull(e, nullptr, 10)) << 20 : (900ull << 20);
+  }();
+  return cap;
+}
+
+bool ResFileOpen() {
+  if (g_res_file)
+    return true;
+  std::error_code ec;
+  std::filesystem::create_directories("logs/scene", ec);
+  // "w+b", not "wb": dedupe reads stored bytes back to compare, and a write-only stream fails every read - which
+  // measured as 32 362 "distinct" buffers with zero duplicates, i.e. the level stored 32 times over.
+  g_res_file = std::fopen("logs/scene/resources.bin", "w+b");
+  return g_res_file != nullptr;
+}
 
 void CaptureUnlockedResource(u32 va) {
   if (!va || g_res_overflow.load(std::memory_order_relaxed))
@@ -111,19 +136,37 @@ void CaptureUnlockedResource(u32 va) {
     return;
   g_res_written_bytes += size;
   std::lock_guard lock(g_res_mutex);
-  if (g_res_blob.size() + size > kResCapBytes) {
+  if (g_res_stored_bytes.load() + size > ResCapBytes()) {
     g_res_overflow.store(true);
     return;
   }
-  const u64 h = std::hash<std::string_view>()(std::string_view(reinterpret_cast<const char *>(p), size_t(size)));
+  const XXH128_hash_t hh = XXH3_128bits(p, size_t(size));
+  const u64 h = hh.low64 ^ (hh.high64 * 1099511628211ull);
+  std::vector<u8> prior;
+  // The stream is buffered, so reading a range written a moment ago sees nothing until the buffer is out. Without this
+  // the comparison failed for every recent buffer and the level was stored several times over: 19 211 "distinct"
+  // buffers against the 7 629 the in-memory version found for the same level.
+  if (!g_res_seen[h].empty() && g_res_file)
+    std::fflush(g_res_file);
   for (auto &[off, sz] : g_res_seen[h]) {
-    if (sz == size && std::memcmp(g_res_blob.data() + off, p, size_t(size)) == 0)
-      return;  // already held, byte for byte - the guest recycles addresses, so content is the identity
+    if (sz != size)
+      continue;
+    prior.resize(size_t(size));
+    if (std::fseek(g_res_file, long(off), SEEK_SET) != 0)
+      continue;
+    if (std::fread(prior.data(), 1, size_t(size), g_res_file) != size_t(size))
+      continue;
+    if (std::memcmp(prior.data(), p, size_t(size)) == 0)
+      return;  // already on disk, byte for byte - the guest recycles addresses, so content is the identity
   }
-  while (g_res_blob.size() % 16)
-    g_res_blob.push_back(0);
-  const u64 off = g_res_blob.size();
-  g_res_blob.insert(g_res_blob.end(), p, p + size);
+  if (!ResFileOpen())
+    return;
+  if (std::fseek(g_res_file, 0, SEEK_END) != 0)
+    return;
+  const u64 off = g_res_stored_bytes.load();
+  if (std::fwrite(p, 1, size_t(size), g_res_file) != size_t(size))
+    return;
+  g_res_stored_bytes += size;
   g_res_seen[h].push_back({off, size});
   g_res_index.push_back({va, {off, size}});
 }
@@ -732,10 +775,7 @@ u32 ResourceCaptureCount() {
   std::lock_guard lock(g_res_mutex);
   return static_cast<u32>(g_res_index.size());
 }
-double ResourceCaptureMB() {
-  std::lock_guard lock(g_res_mutex);
-  return double(g_res_blob.size()) / 1048576.0;
-}
+double ResourceCaptureMB() { return double(g_res_stored_bytes.load()) / 1048576.0; }
 double ResourceCaptureWrittenMB() { return double(g_res_written_bytes.load()) / 1048576.0; }
 bool ResourceCaptureOverflow() { return g_res_overflow.load(); }
 
@@ -745,13 +785,12 @@ void FlushResourceCapture() {
     return;
   std::error_code ec;
   std::filesystem::create_directories("logs/scene", ec);
-  if (FILE *f = std::fopen("logs/scene/resources.bin", "wb")) {
-    std::fwrite(g_res_blob.data(), 1, g_res_blob.size(), f);
-    std::fclose(f);
-  }
+  if (g_res_file)
+    std::fflush(g_res_file);  // the index below may be read while the bytes are still buffered
   if (FILE *f = std::fopen("logs/scene/resources.json", "w")) {
-    std::fprintf(f, "{\"buffers\":%zu,\"bytesStored\":%zu,\"bytesWritten\":%llu,\"overflow\":%s,\"list\":[",
-                 g_res_index.size(), g_res_blob.size(), (unsigned long long)g_res_written_bytes.load(),
+    std::fprintf(f, "{\"buffers\":%zu,\"bytesStored\":%llu,\"bytesWritten\":%llu,\"overflow\":%s,\"list\":[",
+                 g_res_index.size(), (unsigned long long)g_res_stored_bytes.load(),
+                 (unsigned long long)g_res_written_bytes.load(),
                  g_res_overflow.load() ? "true" : "false");
     for (size_t i = 0; i < g_res_index.size(); ++i)
       std::fprintf(f, "%s{\"va\":%u,\"offset\":%llu,\"size\":%llu}", i ? "," : "", g_res_index[i].first,
