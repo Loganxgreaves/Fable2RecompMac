@@ -913,6 +913,7 @@ std::unordered_set<u32> g_drawn_geom;
 // draw points at the same offset. Cleared when a capture starts, so nothing carries across files.
 std::unordered_map<u64, std::pair<u64, u64>> g_blob_dedup;
 u64 g_blob_saved = 0;
+u64 g_blob_alias_rejects = 0;
 
 bool ReadGuestIndices(u32 ib_va, u32 start_index, u32 count, std::vector<u32> &out) {
   if (!ib_va || !count)
@@ -5420,6 +5421,7 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         dump = SceneDumpFrame{};
         g_blob_dedup.clear();
         g_blob_saved = 0;
+        g_blob_alias_rejects = 0;
         dump_frame = s.guest_frames;
         dump.frame = static_cast<u32>(s.guest_frames);
         dump.hasCamera = pk.hasCameraVP;
@@ -5450,8 +5452,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         } else if (total_verts > best_verts) {
           best_verts = total_verts;
           WriteSceneDump("logs/scene/frame.json", "logs/scene/frame.bin", dump);
-          EOT_INFO("[scenedump] dedupe: {} distinct buffers written, {} bytes saved by sharing",
-                 g_blob_dedup.size(), g_blob_saved);
+          EOT_INFO("[scenedump] dedupe: {} distinct buffers written, {} bytes saved by sharing, {} address aliases "
+                 "rejected",
+                 g_blob_dedup.size(), g_blob_saved, g_blob_alias_rejects);
         EOT_INFO("[scenedump] frame {} -> {} draws, {} vertices (best so far); streams with no host bytes {}, "
                    "zero-size {}",
                    dump.frame, dump.draws.size(), total_verts, dump_no_base, dump_zero_size);
@@ -5684,11 +5687,24 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         if (base_byte + size > (pk.views[i].size ? pk.views[i].size : base_byte + size))
           base_byte = 0;  // the rebase does not fit the view: keep the original base
         const u64 key = (u64(reinterpret_cast<uintptr_t>(base)) * 1000003ull) ^ (size * 31ull) ^ (base_byte << 7);
-        if (auto it = g_blob_dedup.find(key); it != g_blob_dedup.end()) {
+        // A hit is only a hit if the bytes are the same. The guest recycles addresses, so keying on (address, size)
+        // assumes a resource's contents never change within a frame, which the engine is not obliged to guarantee. The
+        // comparison runs on a hit only, so it costs nothing on the common path, and a mismatch is counted rather than
+        // silently shared - see [scenedump] alias rejects. (A first guess that this explained a 1511-vs-3840 buffer gap
+        // was wrong: that gap was const blocks, one per draw, not aliasing.)
+        auto it = g_blob_dedup.find(key);
+        bool same = false;
+        if (it != g_blob_dedup.end()) {
+          same = it->second.second == size &&
+                 std::memcmp(dump.blob.data() + it->second.first, base + offset + base_byte, size) == 0;
+        }
+        if (same) {
           r.streams[i].blobOffset = it->second.first;
           r.streams[i].blobSize = it->second.second;
           g_blob_saved += size;
         } else {
+          if (it != g_blob_dedup.end())
+            ++g_blob_alias_rejects;
           r.streams[i].blobOffset = dump.blob.size();
           r.streams[i].blobSize = size;
           dump.blob.insert(dump.blob.end(), base + offset + base_byte, base + offset + base_byte + size);
@@ -5722,9 +5738,12 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         if (src && count && count <= (1u << 21)) {
           const u64 ibytes = count * elem;
           const u64 ikey = (u64(reinterpret_cast<uintptr_t>(src)) * 1000003ull) ^ (ibytes * 31ull) ^ 0x9E37ull;
-          if (auto it = g_blob_dedup.find(ikey); it != g_blob_dedup.end()) {
-            r.indexBlobOffset = it->second.first;
-            r.indexBlobSize = it->second.second;
+          auto iit = g_blob_dedup.find(ikey);
+          const bool isame = iit != g_blob_dedup.end() && iit->second.second == ibytes &&
+                             std::memcmp(dump.blob.data() + iit->second.first, src, ibytes) == 0;
+          if (isame) {
+            r.indexBlobOffset = iit->second.first;
+            r.indexBlobSize = iit->second.second;
             g_blob_saved += ibytes;
           } else {
             AlignSceneBlob(dump.blob);
