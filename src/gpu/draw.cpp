@@ -5461,6 +5461,11 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                    stride_from_reg);
         }
         dump = SceneDumpFrame{};
+        // The blob belongs to the frame, so the sharing table must go with it: a later frame referencing an offset
+        // written by an earlier one would point into bytes that no longer exist. Measured the cost of getting this wrong:
+        // 22 969 table entries against a 9 MB blob, i.e. nearly every reference dangling.
+        g_blob_dedup.clear();
+        g_blob_saved = 0;
         dump_frame = s.guest_frames;
         dump.hasCamera = false;
       }
