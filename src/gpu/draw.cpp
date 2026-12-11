@@ -114,6 +114,10 @@ REXCVAR_DEFINE_BOOL(fable2_debug_skip_bake_chains, false, "Fable2",
 REXCVAR_DEFINE_BOOL(fable2_diag_shadow_seq, false, "Fable2", "Diagnostic: log one frame's shadow-pass draws in order with their pixel shaders");
 REXCVAR_DEFINE_BOOL(fable2_diag_shadow_mask, false, "Fable2", "Diagnostic: whether the shadow mask samples this frame's shadow maps");
 REXCVAR_DEFINE_STRING(fable2_debug_shadow_skip_vs, "", "Fable2", "Debug: vertex shader hashes not drawn into shadow maps");
+REXCVAR_DEFINE_BOOL(fable2_resource_dump, false, "Fable2",
+                    "Diagnostic: write every resource the game has in memory to logs/scene/resources.bin, once per launch. "
+                    "The level is resident at load (measured: 5402 written, +12 across minutes of standing still), so this "
+                    "reads the whole level without a camera, a viewpoint or a pose.");
 REXCVAR_DEFINE_BOOL(fable2_geom_census, false, "Fable2",
                     "Diagnostic: report how many resources the game has written versus how many a draw has read. The gap "
                     "is the geometry that exists at level load and is never drawn - the question that decides whether the "
@@ -903,7 +907,7 @@ struct GeometryPlan {
   u32 tessSegments = 0, tessFirstPatch = 0;  // patch grid (vertex shader gets patch, u, v)
 };
 
-// GEOMETRY CENSUS, drawn side: every vertex/index resource a draw has read since launch. Paired with
+// GEOMETRY CENSUS, drawn side// GEOMETRY CENSUS, drawn side: every vertex/index resource a draw has read since launch. Paired with
 // UnlockedResourceCount() this answers whether the level's static geometry exists at load even when nothing draws it.
 std::unordered_set<u32> g_drawn_geom;
 
@@ -3358,6 +3362,26 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
       vs = RegisterGuestShader(s, vs_va, false);
     slc.vs_va = vs_va;
     slc.vs = vs;
+  }
+  // RESOURCE CAPTURE, driven from here because the cvar system lives here; the bytes are taken at unlock, in
+  // textures.cpp, where the page is already mapped. Sweeping the table from here was measured failing: 1296 of 1441
+  // samples inside _sigtramp, because the port maps guest memory from a signal handler and a sweep faults every page the
+  // game never touched.
+  // Enabled from launch as well as by cvar. Arming mid-play costs the picture: the first flush of a capture hashes and
+  // writes ~100 MB, and toggling it on a live frame produced "stuck frame" warnings for 8 s. The level is resident at
+  // load, so the right time to capture is the load, where a stall is invisible - hence an environment variable the
+  // runner sets before exec rather than a cvar someone flips while playing.
+  static const bool env_dump = std::getenv("FABLE2_RESOURCE_DUMP") != nullptr;
+  SetResourceCapture(env_dump || REXCVAR_GET(fable2_resource_dump));
+  if (env_dump || REXCVAR_GET(fable2_resource_dump)) {
+    static u32 flushed = 0;
+    const u32 held = ResourceCaptureCount();
+    if (held >= flushed + 120) {
+      flushed = held;
+      FlushResourceCapture();
+      EOT_INFO("[resdump] {} buffers, {:.1f} MB distinct of {:.1f} MB written{}", held, ResourceCaptureMB(),
+               ResourceCaptureWrittenMB(), ResourceCaptureOverflow() ? " (OVERFLOW: stopped at 512 MB)" : "");
+    }
   }
   if (REXCVAR_GET(fable2_geom_census)) {
     static bool reported = false;

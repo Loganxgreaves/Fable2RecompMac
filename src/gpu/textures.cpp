@@ -13,6 +13,9 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
+#include <filesystem>
+#include <string_view>
 
 #include <rex/graphics/pipeline/texture/conversion.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -78,6 +81,53 @@ UnlockTable &unlocks() {
 // GEOMETRY CENSUS: every resource the game has written (this table) versus every resource a draw has read (draw.cpp).
 // The question it answers is the one that decides whether per-level geometry extraction is one hook away or a week:
 // how many resources exist at level load that no frame's draw ever references?
+// RESOURCE CAPTURE. The level is resident at load (measured: 5402 resources written, +12 across minutes of standing
+// still), so the wanted instrument is the resources rather than frames from viewpoints. Reading them at unlock time is
+// what makes it cheap: the game has just written those bytes through the port, so the page is mapped and the cost is a
+// memcpy. Sweeping the unlock table later is not the same thing and does not work - reading 5000 arbitrary guest VAs
+// faults every untouched page, and the port maps guest memory from a signal handler, so the render thread sat in
+// _sigtramp (measured: 1296 of 1441 samples) within seconds.
+std::atomic<bool> g_res_capture{false};
+std::mutex g_res_mutex;
+std::vector<u8> g_res_blob;
+std::unordered_map<u64, std::vector<std::pair<u64, u64>>> g_res_seen;  // content hash -> [(offset, size)]
+std::vector<std::pair<u32, std::pair<u64, u64>>> g_res_index;          // [(va, (offset, size))]
+std::atomic<u64> g_res_written_bytes{0};
+std::atomic<bool> g_res_overflow{false};
+constexpr u64 kResCapBytes = 512ull << 20;  // bounded: a capture may not take the machine into swap
+
+void CaptureUnlockedResource(u32 va) {
+  if (!va || g_res_overflow.load(std::memory_order_relaxed))
+    return;
+  const u32 f0 = mem::load<u32>(va + obj::kBufferFetch0);
+  const u32 f1 = mem::load<u32>(va + obj::kBufferFetch1);
+  if ((f0 & 3u) != 3u)  // not a buffer: textures keep a different header and are captured by the texture path
+    return;
+  const u64 size = u64((f1 >> 2) & 0xFFFFFFu) * 4u;
+  if (!size || size > (16ull << 20))
+    return;
+  const u8 *p = mem::phys<u8>(f0 & ~3u);
+  if (!p)
+    return;
+  g_res_written_bytes += size;
+  std::lock_guard lock(g_res_mutex);
+  if (g_res_blob.size() + size > kResCapBytes) {
+    g_res_overflow.store(true);
+    return;
+  }
+  const u64 h = std::hash<std::string_view>()(std::string_view(reinterpret_cast<const char *>(p), size_t(size)));
+  for (auto &[off, sz] : g_res_seen[h]) {
+    if (sz == size && std::memcmp(g_res_blob.data() + off, p, size_t(size)) == 0)
+      return;  // already held, byte for byte - the guest recycles addresses, so content is the identity
+  }
+  while (g_res_blob.size() % 16)
+    g_res_blob.push_back(0);
+  const u64 off = g_res_blob.size();
+  g_res_blob.insert(g_res_blob.end(), p, p + size);
+  g_res_seen[h].push_back({off, size});
+  g_res_index.push_back({va, {off, size}});
+}
+
 u32 UnlockedCountInternal() {
   auto &u = unlocks();
   std::lock_guard lock(u.mutex);
@@ -677,6 +727,51 @@ void PreloadAnnouncedTextures(VideoState &s, f64 budget_ms) {
 
 u32 UnlockedResourceCount() { return UnlockedCountInternal(); }
 
+void SetResourceCapture(bool on) { g_res_capture.store(on); }
+u32 ResourceCaptureCount() {
+  std::lock_guard lock(g_res_mutex);
+  return static_cast<u32>(g_res_index.size());
+}
+double ResourceCaptureMB() {
+  std::lock_guard lock(g_res_mutex);
+  return double(g_res_blob.size()) / 1048576.0;
+}
+double ResourceCaptureWrittenMB() { return double(g_res_written_bytes.load()) / 1048576.0; }
+bool ResourceCaptureOverflow() { return g_res_overflow.load(); }
+
+void FlushResourceCapture() {
+  std::lock_guard lock(g_res_mutex);
+  if (g_res_index.empty())
+    return;
+  std::error_code ec;
+  std::filesystem::create_directories("logs/scene", ec);
+  if (FILE *f = std::fopen("logs/scene/resources.bin", "wb")) {
+    std::fwrite(g_res_blob.data(), 1, g_res_blob.size(), f);
+    std::fclose(f);
+  }
+  if (FILE *f = std::fopen("logs/scene/resources.json", "w")) {
+    std::fprintf(f, "{\"buffers\":%zu,\"bytesStored\":%zu,\"bytesWritten\":%llu,\"overflow\":%s,\"list\":[",
+                 g_res_index.size(), g_res_blob.size(), (unsigned long long)g_res_written_bytes.load(),
+                 g_res_overflow.load() ? "true" : "false");
+    for (size_t i = 0; i < g_res_index.size(); ++i)
+      std::fprintf(f, "%s{\"va\":%u,\"offset\":%llu,\"size\":%llu}", i ? "," : "", g_res_index[i].first,
+                   (unsigned long long)g_res_index[i].second.first,
+                   (unsigned long long)g_res_index[i].second.second);
+    std::fprintf(f, "]}\n");
+    std::fclose(f);
+  }
+}
+
+std::vector<u32> UnlockedResourceList() {
+  auto &u = unlocks();
+  std::lock_guard lock(u.mutex);
+  std::vector<u32> out;
+  out.reserve(u.seq.size());
+  for (const auto &kv : u.seq)
+    out.push_back(kv.first);
+  return out;
+}
+
 u32 GuestTextureCount() {
   auto &s = state();
   std::lock_guard lock(s.mutex);
@@ -684,6 +779,8 @@ u32 GuestTextureCount() {
 }
 
 void NotifyResourceUnlocked(u32 resource_va) {
+  if (g_res_capture.load(std::memory_order_relaxed))
+    CaptureUnlockedResource(resource_va);
   auto &u = unlocks();
   {
     std::lock_guard lock(u.mutex);

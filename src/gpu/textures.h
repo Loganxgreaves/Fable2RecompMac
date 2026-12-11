@@ -54,6 +54,16 @@ void NotifyResourceUnlocked(u32 resource_va);
 u32 UnlockedResourceCount();
 /// Number of guest textures currently known - the part of the written set that is not geometry.
 u32 GuestTextureCount();
+/// Every resource VA the game has written since launch - the resident set, independent of what any frame draws.
+std::vector<u32> UnlockedResourceList();
+/// Resource capture: bytes are taken when the game releases its write lock, because the game has just written through
+/// that page and it is mapped. Enabled from the cvar layer; see FlushResourceCapture for the output.
+void SetResourceCapture(bool on);
+void FlushResourceCapture();
+u32 ResourceCaptureCount();
+double ResourceCaptureMB();
+double ResourceCaptureWrittenMB();
+bool ResourceCaptureOverflow();
 void NotifyResourceUnlockedLocked(VideoState &s, u32 resource_va);
 u64 ResourceUnlockSeq(u32 resource_va);
 
