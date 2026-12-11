@@ -115,6 +115,11 @@ REXCVAR_DEFINE_BOOL(fable2_diag_shadow_seq, false, "Fable2", "Diagnostic: log on
 REXCVAR_DEFINE_BOOL(fable2_diag_shadow_mask, false, "Fable2", "Diagnostic: whether the shadow mask samples this frame's shadow maps");
 REXCVAR_DEFINE_STRING(fable2_debug_shadow_skip_vs, "", "Fable2", "Debug: vertex shader hashes not drawn into shadow maps");
 REXCVAR_DEFINE_BOOL(fable2_debug_shadow_skip_tess, false, "Fable2", "Debug: landscape patches are not drawn into shadow maps");
+REXCVAR_DEFINE_STRING(fable2_debug_skip_vs, "", "Fable2",
+                      "Debug: do not draw these vertex shader hashes (comma list). The inverse of fable2_debug_only_vs and "
+                      "the useful direction for a deferred renderer: isolating one draw composites to black, because the "
+                      "passes that combine it are skipped too, but removing one draw from a complete frame shows exactly "
+                      "what it was contributing.");
 REXCVAR_DEFINE_STRING(fable2_debug_only_vs, "", "Fable2",
                       "Debug: draw only these vertex shader hashes (comma list, empty = all). Answers \"what does this "
                       "draw actually paint?\" - the question a captured draw list cannot answer, because a generated "
@@ -3336,6 +3341,15 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
     slc.vs = vs;
   }
   {
+    const std::string skip = REXCVAR_GET(fable2_debug_skip_vs);
+    if (!skip.empty() && vs && DrawMatchesList(skip, vs->hash, 0)) {
+      static u32 skipped_skip = 0;
+      ++skipped_skip;
+      u32 n;
+      if (DiagShouldLog(0x6123, &n))
+        EOT_INFO("[skip-vs] skipped {} draws this run; not drawing {}", skipped_skip, skip);
+      return false;
+    }
     const std::string only = REXCVAR_GET(fable2_debug_only_vs);
     if (!only.empty() && vs && !DrawMatchesList(only, vs->hash, 0)) {
       static u32 skipped = 0;
