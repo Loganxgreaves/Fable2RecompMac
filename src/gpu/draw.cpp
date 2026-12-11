@@ -3279,6 +3279,7 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   pk.host_base_vertex = 0;
   pk.tess_segments = geom.tessSegments;
   pk.tess_first_patch = geom.tessFirstPatch;
+  pk.tess_patch_count = geom.tessSegments ? static_cast<u32>(geom.vertexCount / ((geom.tessSegments + 1) * (geom.tessSegments + 1))) : 0;
   pk.zero = UploadAlloc{};
   DeviceView dev = Device(device_va);
   const u8 *regs = nullptr;
@@ -5521,6 +5522,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       r.index32 = pk.hasCached ? pk.cached.is32 : true;
       // If every stream could be rebased by the base vertex, the draw no longer needs one.
       r.baseVertex = pk.host_base_vertex;
+      r.tessSegments = pk.tess_segments;
+      r.tessFirstPatch = pk.tess_first_patch;
+      r.tessPatchCount = pk.tess_patch_count;
       // The viewport separates the player's pass from everything else; the camera gate above already reads these.
       r.vportScaleX = dev.F32(dev::kVportXScale);
       r.vportScaleY = dev.F32(dev::kVportYScale);

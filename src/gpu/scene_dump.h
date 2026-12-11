@@ -46,6 +46,13 @@ struct SceneDumpDraw {
   u32 topology = 0;
   u32 vertexCount = 0;
   u32 indexCount = 0;
+  // The landscape path: a tessellated patch draw's grid parameters. The vertex shader receives r0 = (patch, u, v), and
+  // these two numbers say which patch range and how finely the port subdivided it. Without them a captured draw cannot
+  // be told apart from an ordinary mesh draw, which is why the interior-floor question could not be answered from the
+  // capture: a floor that is generated as landscape patches looks exactly like a floor that is a model.
+  u32 tessSegments = 0;
+  u32 tessFirstPatch = 0;
+  u32 tessPatchCount = 0;
   bool indexed = false;
   bool index32 = false;
   i32 baseVertex = 0;
@@ -58,6 +65,10 @@ struct SceneDumpDraw {
   } streams[16];
   u64 indexBlobOffset = 0;
   u64 indexBlobSize = 0;
+  // The viewport this draw rendered into. The player's pass is the one whose viewport is the frame; shadow maps,
+  // reflections and mask targets are smaller. Without this an offline consumer has to guess which of ~40 passes carries
+  // the camera, and guessing by matrix contents produced two degenerate false positives.
+  float vportScaleX = 0, vportScaleY = 0, vportOffsetX = 0, vportOffsetY = 0;
   u64 vsConstsOffset = 0, vsConstsSize = 0;
   u64 psConstsOffset = 0, psConstsSize = 0;
   // The port's SharedConstants block as uploaded for this draw. It is fixed state the port *builds* (texture and
@@ -184,6 +195,8 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
     std::fprintf(out,
                  "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"layout\":\"%016llx\",\"topology\":%u,"
                  "\"vertexCount\":%u,\"indexCount\":%u,\"indexed\":%s,\"index32\":%s,\"baseVertex\":%d,"
+                 "\"tessSegments\":%u,\"tessFirstPatch\":%u,\"tessPatchCount\":%u,"
+                 "\"vport\":[%.4f,%.4f,%.4f,%.4f],"
                  "\"indexBlob\":[%llu,%llu],\"vsConsts\":[%llu,%llu],\"psConsts\":[%llu,%llu],"
                  "\"sharedConsts\":[%llu,%llu],\"rtColor\":[%u,%u,%u,%u],\"rtDepth\":%u,\"rtBase\":%u,"
                  "\"blend\":[%d,%u,%u,%u,%u,%u,%u,%u],\"cull\":%u,\"depth\":[%d,%d,%u],\"frontFace\":%u,"
@@ -191,6 +204,8 @@ inline bool WriteSceneDump(const std::string &json_path, const std::string &bin_
                  d ? "," : "", static_cast<unsigned long long>(r.vs), static_cast<unsigned long long>(r.ps),
                  static_cast<unsigned long long>(r.layout), r.topology, r.vertexCount, r.indexCount,
                  r.indexed ? "true" : "false", r.index32 ? "true" : "false", r.baseVertex,
+                 r.tessSegments, r.tessFirstPatch, r.tessPatchCount,
+                 r.vportScaleX, r.vportScaleY, r.vportOffsetX, r.vportOffsetY,
                  static_cast<unsigned long long>(r.indexBlobOffset),
                  static_cast<unsigned long long>(r.indexBlobSize),
                  static_cast<unsigned long long>(r.vsConstsOffset),

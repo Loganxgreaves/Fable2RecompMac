@@ -141,10 +141,20 @@ struct DrawPacket {
   i32 host_base_vertex = 0;
   // Host vertex ID minus this is the guest vertex index (r0.x in the shader).
   i32 vertex_id_bias = 0;
-  u32 tess_segments = 0, tess_first_patch = 0;  // tessellated patch draw
+  u32 tess_segments = 0, tess_first_patch = 0, tess_patch_count = 0;  // tessellated patch draw
   // Vertex pulling table (SharedConstants::vertexPullTable), uploaded at capture.
   u64 vertex_pull_table = 0;
   u32 max_slot = 0;
+  // Guest addresses of the vertex streams and of the index buffer, carried with the packet so a diagnostic can decode the
+  // very vertices this draw used instead of matching against a capture taken in another frame.
+  u32 stream_va[16] = {};
+  // Host address of each stream's first byte. Guest memory stays mapped for the life of the process, so this is stable for
+  // the probe to read the exact vertices the draw used, in the same frame - the guest-address form read back as zeros.
+  const u8 *stream_host[16] = {};
+  // The guest stream is uploaded from data + first (first = lo*stride), so a vertex index addresses the buffer at that
+  // offset - reading from the pointer alone is short by exactly this.
+  u64 stream_first[16] = {};
+  u32 index_va = 0;
   u32 strides[16] = {};
   plume::RenderVertexBufferView views[16];
   plume::RenderInputSlot slots[16];
