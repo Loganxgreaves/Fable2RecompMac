@@ -7,6 +7,7 @@
 #include "gpu/pipeline/pipeline_cache.h"
 #endif
 #include "generated/Fable2_init.h"
+#include "gameplay_trace.h"
 #include "gpu_capture.h"
 #include "heap.h"
 
@@ -150,6 +151,9 @@ class Fable2App : public rex::ReXApp {
 
   // The window and its title exist by now (SetupPresentation runs first).
   void OnPreLaunchModule() override {
+    // Phase 0 oracle trace recorder: a host pump thread doing pure memory reads once per guest
+    // sim tick, enabled only by FABLE2_GAMEPLAY_TRACE=<path>. No guest calls, no effect otherwise.
+    gameplay_trace::Start();
 #if defined(FABLE2_NATIVE_RENDERER)
     if (!eot::gpu::Video::CreateHostDevice(window())) {
       REXLOG_ERROR("Native renderer: failed to create the host device");
@@ -242,6 +246,7 @@ class Fable2App : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    gameplay_trace::Stop();
 #if defined(FABLE2_NATIVE_RENDERER)
     eot::gpu::Video::BeginShutdown();
     eot::gpu::Video::Shutdown();

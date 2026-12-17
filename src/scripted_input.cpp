@@ -19,6 +19,7 @@
 // its window is in the background.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdint>
@@ -69,6 +70,55 @@ Player &player() {
   static Player p;
   return p;
 }
+
+// Snapshot of the pad state actually delivered to the guest, read by gameplay_trace.h's pump
+// thread. Updated on every XamInputGetState call so the trace records the merged input (real pad
+// + scripted overlay), not the script text.
+struct TracePad {
+  std::atomic<uint16_t> buttons{0};
+  std::atomic<int16_t> lx{0}, ly{0}, rx{0}, ry{0};
+  std::atomic<uint8_t> lt{0}, rt{0}, connected{0}, scripted{0};
+};
+TracePad &trace_pad() {
+  static TracePad p;
+  return p;
+}
+
+void UpdateTracePad(const rex::input::X_INPUT_STATE *state, bool connected, bool scripted) {
+  TracePad &t = trace_pad();
+  if (state != nullptr) {
+    const auto &g = state->gamepad;
+    t.buttons.store(static_cast<uint16_t>(g.buttons), std::memory_order_relaxed);
+    t.lx.store(static_cast<int16_t>(g.thumb_lx), std::memory_order_relaxed);
+    t.ly.store(static_cast<int16_t>(g.thumb_ly), std::memory_order_relaxed);
+    t.rx.store(static_cast<int16_t>(g.thumb_rx), std::memory_order_relaxed);
+    t.ry.store(static_cast<int16_t>(g.thumb_ry), std::memory_order_relaxed);
+    t.lt.store(static_cast<uint8_t>(g.left_trigger), std::memory_order_relaxed);
+    t.rt.store(static_cast<uint8_t>(g.right_trigger), std::memory_order_relaxed);
+  }
+  t.connected.store(connected ? 1 : 0, std::memory_order_relaxed);
+  t.scripted.store(scripted ? 1 : 0, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+extern "C" void Fable2TracePadState(uint16_t *buttons, int16_t axes[4], uint8_t *lt, uint8_t *rt,
+                                    uint8_t *connected, uint8_t *scripted) {
+  TracePad &t = trace_pad();
+  if (buttons != nullptr) *buttons = t.buttons.load(std::memory_order_relaxed);
+  if (axes != nullptr) {
+    axes[0] = t.lx.load(std::memory_order_relaxed);
+    axes[1] = t.ly.load(std::memory_order_relaxed);
+    axes[2] = t.rx.load(std::memory_order_relaxed);
+    axes[3] = t.ry.load(std::memory_order_relaxed);
+  }
+  if (lt != nullptr) *lt = t.lt.load(std::memory_order_relaxed);
+  if (rt != nullptr) *rt = t.rt.load(std::memory_order_relaxed);
+  if (connected != nullptr) *connected = t.connected.load(std::memory_order_relaxed);
+  if (scripted != nullptr) *scripted = t.scripted.load(std::memory_order_relaxed);
+}
+
+namespace {
 
 int64_t NowMs(const Player &p) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - p.epoch).count();
@@ -327,6 +377,7 @@ extern "C" REX_FUNC(__imp__XamInputGetState) {
   std::lock_guard lock(p.mutex);
   PollScriptLocked(p);
   if (!p.armed) {
+    UpdateTracePad(state, result == X_ERROR_SUCCESS, false);
     ctx.r3.u64 = result;
     return;
   }
@@ -340,6 +391,7 @@ extern "C" REX_FUNC(__imp__XamInputGetState) {
     cur = s;
   }
   if (cur.disconnect) {
+    UpdateTracePad(nullptr, false, true);
     ctx.r3.u64 = X_ERROR_DEVICE_NOT_CONNECTED;
     return;
   }
@@ -363,5 +415,6 @@ extern "C" REX_FUNC(__imp__XamInputGetState) {
     }
     state->packet_number = static_cast<uint32_t>(state->packet_number) + (p.changes << 16);
   }
+  UpdateTracePad(state, true, true);
   ctx.r3.u64 = X_ERROR_SUCCESS;
 }
