@@ -13,6 +13,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -21,8 +22,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 extern "C" void Fable2TracePadState(uint16_t *buttons, int16_t axes[4], uint8_t *lt, uint8_t *rt,
                                     uint8_t *connected, uint8_t *scripted);
@@ -35,6 +39,16 @@ struct Vec3 {
 
 struct StateSample {
   bool valid = false;
+  uint32_t hero_entity = 0;
+  bool stats_valid = false;
+  bool has_money = false;
+  int32_t money = 0;
+  bool has_health = false;
+  float health = 0.0f, max_health = 0.0f;
+  bool has_renown = false;
+  int32_t renown = 0;
+  bool has_xp = false;
+  float xp = 0.0f;
   uint32_t world_tick = 0;
   uint32_t game_tick = 0;
   float world_time = 0.0f;
@@ -56,6 +70,15 @@ using Clock = std::chrono::steady_clock;
 inline uint32_t U32Raw(const uint8_t *base, uint32_t at) {
   if (base == nullptr || at == 0) return 0u;
   return __builtin_bswap32(*reinterpret_cast<const volatile uint32_t *>(base + at));
+}
+
+inline int32_t I32Raw(const uint8_t *base, uint32_t at) {
+  return static_cast<int32_t>(U32Raw(base, at));
+}
+
+inline uint16_t U16Raw(const uint8_t *base, uint32_t at) {
+  if (base == nullptr || at == 0) return 0u;
+  return __builtin_bswap16(*reinterpret_cast<const volatile uint16_t *>(base + at));
 }
 
 inline float F32Raw(const uint8_t *base, uint32_t at) {
@@ -223,6 +246,410 @@ inline bool HeroPlacement(const uint8_t *base, uint32_t entity, Vec3 *pos_out, V
   return false;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Event readbacks (docs/GAMEPLAY-SCHEMA.md §2.3 / §3). Pure reads of the guest's own data:
+//   * hero components (CECMoney 81, CECHealth 36, CECStats 57, CECExperience 164, CECInventory 13,
+//     CECQuestLog 102) through the entity component table (presence bitmap +0x24, sorted {id, ptr}
+//     pairs +0x48/+0x4C, accelerator bytes +0x8C);
+//   * the TopBox front record (GUI+32 -> HUD+88 -> channels -> record/provider) for dialogue/info
+//     boxes: title Babel tag hash at +4 and provider body tags/classes;
+//   * active Gameface presentations (GUI+16 -> AKPlayer+72 array, root active bit 0x2000 at
+//     root+0x1C) for screen open/close events;
+//   * the HUD `Subtitles` text element (GUI registry 6) as a hashed resolved string.
+// Text is emitted as 32-bit FNV-1 hashes (`text:<8hex>`, `literal:<8hex>`), never literal game
+// strings. Hashes of Babel tags match the guest's own Fnv1(name) convention (multiply then xor).
+// ---------------------------------------------------------------------------------------------
+
+inline uint32_t Fnv1Byte(uint32_t h, uint8_t c) { return (h * 0x01000193u) ^ c; }
+
+inline uint32_t Fnv1String(const char *s) {
+  uint32_t h = 0x811C9DC5u;
+  for (; s != nullptr && *s != 0; ++s) h = Fnv1Byte(h, static_cast<uint8_t>(*s));
+  return h;
+}
+
+inline std::string Hex8(uint32_t v) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%08x", v);
+  return std::string(buf);
+}
+
+inline void AppendJsonString(std::string &out, const std::string &s) {
+  out += '"';
+  for (const char c : s) {
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  out += '"';
+}
+
+// C-string handle: handle_field -> block -> char* (the game's `char***` form).
+inline uint32_t HashCStringHandle(const uint8_t *base, uint32_t handle_field, uint32_t cap = 160) {
+  const uint32_t inner = U32Raw(base, handle_field);
+  if (!Plausible(inner)) return 0u;
+  const uint32_t chars = U32Raw(base, inner);
+  if (!Plausible(chars)) return 0u;
+  uint32_t h = 0x811C9DC5u;
+  bool any = false;
+  for (uint32_t i = 0; i < cap; ++i) {
+    const uint8_t c = U8Raw(base, chars + i);
+    if (c == 0u) break;
+    h = Fnv1Byte(h, c);
+    any = true;
+  }
+  return any ? h : 0u;
+}
+
+// Refcounted LHString wide handle: handle_field -> block -> {u32 chars, u32 length, ...} with
+// UTF-16 big-endian code units. Decode the basic plane to UTF-8 bytes and FNV-1 those bytes.
+inline uint32_t HashWideStringHandle(const uint8_t *base, uint32_t handle_field, uint32_t cap = 160) {
+  const uint32_t block = U32Raw(base, handle_field);
+  if (!Plausible(block)) return 0u;
+  const uint32_t chars = U32Raw(base, block);
+  if (!Plausible(chars)) return 0u;
+  uint32_t len = U32Raw(base, block + 4u);
+  if (len > cap) len = cap;
+  uint32_t h = 0x811C9DC5u;
+  bool any = false;
+  for (uint32_t i = 0; i < len; ++i) {
+    const uint16_t unit = U16Raw(base, chars + i * 2u);
+    if (unit == 0u) break;
+    any = true;
+    if (unit < 0x80u) {
+      h = Fnv1Byte(h, static_cast<uint8_t>(unit));
+    } else if (unit < 0x800u) {
+      h = Fnv1Byte(h, static_cast<uint8_t>(0xC0u | (unit >> 6)));
+      h = Fnv1Byte(h, static_cast<uint8_t>(0x80u | (unit & 0x3Fu)));
+    } else {
+      h = Fnv1Byte(h, static_cast<uint8_t>(0xE0u | (unit >> 12)));
+      h = Fnv1Byte(h, static_cast<uint8_t>(0x80u | ((unit >> 6) & 0x3Fu)));
+      h = Fnv1Byte(h, static_cast<uint8_t>(0x80u | (unit & 0x3Fu)));
+    }
+  }
+  return any ? h : 0u;
+}
+
+inline uint32_t EntityComponent(const uint8_t *base, uint32_t entity, uint32_t id) {
+  if (!Plausible(entity) || id >= 512u) return 0u;
+  const uint32_t presence = U32Raw(base, entity + 0x24u + (id / 32u) * 4u);
+  if (((presence >> (id % 32u)) & 1u) == 0u) return 0u;
+  const uint32_t pairs = U32Raw(base, entity + 0x48u);
+  const uint32_t pairs_end = U32Raw(base, entity + 0x4Cu);
+  if (!Plausible(pairs) || pairs_end < pairs || (pairs_end - pairs) > 8u * 512u) return 0u;
+  const uint32_t accelerator = U32Raw(base, entity + 0x8Cu);
+  if (Plausible(accelerator)) {
+    const uint32_t slot = U8Raw(base, accelerator + id);
+    const uint32_t at = pairs + 8u * slot;
+    if (at + 8u <= pairs_end && U32Raw(base, at) == id) {
+      const uint32_t component = U32Raw(base, at + 4u);
+      if (Plausible(component)) return component;
+    }
+  }
+  for (uint32_t at = pairs; at + 8u <= pairs_end; at += 8u) {
+    if (U32Raw(base, at) == id) {
+      const uint32_t component = U32Raw(base, at + 4u);
+      if (Plausible(component)) return component;
+    }
+  }
+  return 0u;
+}
+
+inline void ReadHeroStats(const uint8_t *base, uint32_t hero, StateSample *s) {
+  if (!Plausible(hero)) return;
+  bool any = false;
+  if (const uint32_t money = EntityComponent(base, hero, 81u)) {
+    s->has_money = true;
+    s->money = I32Raw(base, money + 0x0Cu);
+    any = true;
+  }
+  if (const uint32_t health = EntityComponent(base, hero, 36u)) {
+    const float h = F32Raw(base, health + 0x14u);
+    const float m = F32Raw(base, health + 0x1Cu);
+    if (std::isfinite(h) && std::isfinite(m)) {
+      s->has_health = true;
+      s->health = h;
+      s->max_health = m;
+      any = true;
+    }
+  }
+  if (const uint32_t stats = EntityComponent(base, hero, 57u)) {
+    s->has_renown = true;
+    s->renown = I32Raw(base, stats + 0x1Cu);
+    any = true;
+  }
+  if (const uint32_t experience = EntityComponent(base, hero, 164u)) {
+    const uint32_t earned = U32Raw(base, experience + 0x20u);
+    if (Plausible(earned)) {
+      float total = 0.0f;
+      bool ok = false;
+      for (uint32_t pool = 0; pool < 4u; ++pool) {
+        const float v = F32Raw(base, earned + 4u * pool);
+        if (std::isfinite(v)) {
+          total += v;
+          ok = true;
+        }
+      }
+      if (ok) {
+        s->has_xp = true;
+        s->xp = total;
+        any = true;
+      }
+    }
+  }
+  s->stats_valid = any;
+}
+
+struct InventorySnap {
+  std::map<uint32_t, uint32_t> counts;  // GDB record id -> summed count
+};
+
+inline bool ReadInventory(const uint8_t *base, uint32_t hero, InventorySnap *out) {
+  out->counts.clear();
+  if (!Plausible(hero)) return false;
+  const uint32_t inventory = EntityComponent(base, hero, 13u);
+  if (!Plausible(inventory)) return false;
+  const uint32_t sentinel = U32Raw(base, inventory + 0x10u);
+  if (!Plausible(sentinel)) return false;
+  uint32_t node = U32Raw(base, sentinel);
+  for (uint32_t guard = 0; guard < 4096u && Plausible(node) && node != sentinel; ++guard) {
+    const uint32_t item = U32Raw(base, node + 8u);
+    if (Plausible(item)) {
+      const uint32_t record = U32Raw(base, item + 0x04u);
+      const uint32_t count = U32Raw(base, item + 0x0Cu);
+      if (record != 0u) out->counts[record] += count;
+    }
+    node = U32Raw(base, node);
+  }
+  return true;
+}
+
+struct QuestSnap {
+  uint32_t name_hash = 0;
+  uint32_t record = 0;
+  uint32_t flags = 0;
+  int32_t reward_renown = 0;
+  int32_t reward_money = 0;
+  uint32_t objective_param = 0;
+  float days_remaining = 0.0f;
+  uint32_t tasks = 0;
+  uint32_t task_hash = 0;
+  bool task_done = false;
+
+  bool operator==(const QuestSnap &o) const {
+    return record == o.record && flags == o.flags && reward_renown == o.reward_renown &&
+           reward_money == o.reward_money && objective_param == o.objective_param &&
+           days_remaining == o.days_remaining && tasks == o.tasks && task_hash == o.task_hash &&
+           task_done == o.task_done;
+  }
+};
+
+inline bool ReadQuests(const uint8_t *base, uint32_t hero, std::map<uint32_t, QuestSnap> *out) {
+  out->clear();
+  if (!Plausible(hero)) return false;
+  const uint32_t log = EntityComponent(base, hero, 102u);
+  if (!Plausible(log)) return false;
+  const uint32_t begin = U32Raw(base, log + 0x10u);
+  const uint32_t end = U32Raw(base, log + 0x14u);
+  if (begin == 0u && end == 0u) return true;
+  if (!Plausible(begin) || !Plausible(end) || end < begin) return false;
+  const uint32_t span = end - begin;
+  if ((span % 12u) != 0u || (span / 12u) > 512u) return false;
+  for (uint32_t at = begin; at < end; at += 12u) {
+    const uint32_t quest = U32Raw(base, at + 4u);
+    if (!Plausible(quest)) continue;
+    uint32_t name_hash = U32Raw(base, at);
+    if (name_hash == 0u) name_hash = quest;
+    QuestSnap q;
+    q.name_hash = name_hash;
+    q.record = U32Raw(base, quest + 4u);
+    q.flags |= U8Raw(base, quest + 12u) != 0u ? 1u : 0u;   // Unlocked
+    q.flags |= U8Raw(base, quest + 13u) != 0u ? 64u : 0u;  // Active
+    q.flags |= U8Raw(base, quest + 20u) != 0u ? 32u : 0u;  // Primary
+    q.flags |= U8Raw(base, quest + 21u) != 0u ? 2u : 0u;   // Completed
+    q.flags |= U8Raw(base, quest + 22u) != 0u ? 4u : 0u;   // Failed
+    q.flags |= U8Raw(base, quest + 77u) != 0u ? 8u : 0u;   // AppearOnWorldMap
+    q.flags |= U8Raw(base, quest + 78u) != 0u ? 16u : 0u;  // Viewed
+    q.reward_renown = I32Raw(base, quest + 32u);
+    q.reward_money = I32Raw(base, quest + 36u);
+    q.objective_param = U32Raw(base, quest + 40u);
+    const float days = F32Raw(base, quest + 44u);
+    q.days_remaining = std::isfinite(days) ? days : 0.0f;
+    const uint32_t tasks = U32Raw(base, quest + 104u);
+    const uint32_t tasks_end = U32Raw(base, quest + 108u);
+    if (Plausible(tasks) && tasks_end > tasks && ((tasks_end - tasks) % 8u) == 0u &&
+        (tasks_end - tasks) <= 0x400u) {
+      q.tasks = (tasks_end - tasks) / 8u;
+      const uint32_t last = tasks_end - 8u;
+      q.task_hash = HashCStringHandle(base, last);
+      q.task_done = U8Raw(base, last + 4u) != 0u;
+    }
+    (*out)[name_hash] = q;
+  }
+  return true;
+}
+
+struct TopBoxSnap {
+  bool present = false;
+  uint32_t title_hash = 0;
+  uint32_t record_hash = 0;
+  uint32_t cls = 0xFFu;
+  uint32_t body = 0;
+  uint32_t body2 = 0;
+  uint32_t body3 = 0;
+  bool show_a = false, hold_a = false, show_y = false, hold_y = false;
+  uint32_t remaining_ms = 0;
+
+  bool SameContent(const TopBoxSnap &o) const {
+    return present == o.present && title_hash == o.title_hash && cls == o.cls && body == o.body &&
+           body2 == o.body2 && body3 == o.body3 && show_a == o.show_a && hold_a == o.hold_a &&
+           show_y == o.show_y && hold_y == o.hold_y && record_hash == o.record_hash;
+  }
+};
+
+inline TopBoxSnap ReadTopBox(const uint8_t *base) {
+  TopBoxSnap s;
+  const uint32_t gui = U32Raw(base, 0x83496B08u);
+  if (!Plausible(gui)) return s;
+  const uint32_t hud = U32Raw(base, gui + 32u);
+  if (!Plausible(hud)) return s;
+  const uint32_t manager = U32Raw(base, hud + 88u);
+  if (!Plausible(manager)) return s;
+  // Hidden by a script: manager+0 or manager+1 keeps the records but hides the group.
+  if (U8Raw(base, manager) != 0u || U8Raw(base, manager + 1u) != 0u) return s;
+  const uint32_t channels_begin = U32Raw(base, manager + 8u);
+  const uint32_t channels_end = U32Raw(base, manager + 12u);
+  if (!Plausible(channels_begin) || channels_end < channels_begin ||
+      (channels_end - channels_begin) > 16u * 4u)
+    return s;
+  uint32_t record = 0u;
+  for (uint32_t at = channels_begin; at < channels_end && record == 0u; at += 4u) {
+    const uint32_t list = U32Raw(base, at);
+    if (!Plausible(list)) continue;
+    const uint32_t begin = U32Raw(base, list + 4u);
+    const uint32_t end = U32Raw(base, list + 8u);
+    if (!Plausible(begin) || end <= begin || ((end - begin) & ~3u) == 0u) continue;
+    const uint32_t last = U32Raw(base, end - 4u);
+    if (Plausible(last)) record = last;
+  }
+  if (!Plausible(record)) return s;
+  s.present = true;
+  s.record_hash = U32Raw(base, record);
+  s.title_hash = U32Raw(base, record + 4u);
+  s.show_a = U8Raw(base, record + 16u) != 0u;
+  s.hold_a = U8Raw(base, record + 17u) != 0u;
+  s.show_y = U8Raw(base, record + 24u) != 0u;
+  s.hold_y = U8Raw(base, record + 25u) != 0u;
+  const float rem = F32Raw(base, record + 12u);
+  s.remaining_ms = (std::isfinite(rem) && rem > 0.0f) ? static_cast<uint32_t>(rem) : 0u;
+  const uint32_t provider = U32Raw(base, record + 8u);
+  if (!Plausible(provider)) return s;
+  const uint32_t vtable = U32Raw(base, provider);
+  if (vtable == 0x820A4268u) {
+    s.cls = 0u;
+    s.body = U32Raw(base, provider + 4u);
+  } else if (vtable == 0x820A4270u) {
+    s.cls = 1u;
+    s.body = U32Raw(base, provider + 4u);
+    s.body2 = U32Raw(base, provider + 8u);
+    s.body3 = U32Raw(base, provider + 12u);
+  } else if (vtable == 0x820A4278u) {
+    s.cls = 2u;
+    s.body = U32Raw(base, provider + 4u);
+    s.body2 = U32Raw(base, provider + 8u);
+  } else if (vtable == 0x820A16F0u) {
+    s.cls = 3u;
+    s.body = HashWideStringHandle(base, provider + 8u);
+  }
+  return s;
+}
+
+inline bool ReadUiScreens(const uint8_t *base, std::set<std::string> *out) {
+  out->clear();
+  const uint32_t gui = U32Raw(base, 0x83496B08u);
+  if (!Plausible(gui)) return false;
+  const uint32_t player = U32Raw(base, gui + 16u);
+  if (!Plausible(player)) return false;
+  const uint32_t array = U32Raw(base, player + 72u);
+  const uint32_t count = U32Raw(base, player + 80u);
+  if (!Plausible(array) || count > 256u) return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t presentation = U32Raw(base, array + i * 4u);
+    if (!Plausible(presentation)) continue;
+    const uint32_t root = U32Raw(base, presentation + 500u);
+    if (!Plausible(root)) continue;
+    if ((U16Raw(base, root + 0x1Cu) & 0x2000u) == 0u) continue;  // root active bit
+    // The two presentation-level suppression bytes are INVERTED (0 is live, 1 is parked):
+    // pausemainmenu.bgf and menucycler.bgf stay in the registry with +872/+873 set while hidden.
+    if (U8Raw(base, presentation + 872u) != 0u || U8Raw(base, presentation + 873u) != 0u) continue;
+    const uint32_t name_ptr = U32Raw(base, presentation + 12u);
+    const uint32_t len = U16Raw(base, presentation + 16u);
+    if (!Plausible(name_ptr) || len == 0u || len > 200u) continue;
+    std::string name;
+    for (uint32_t j = 0; j < len; ++j) {
+      const char c = static_cast<char>(U8Raw(base, name_ptr + j));
+      if (c == 0) break;
+      name.push_back(c);
+    }
+    const std::size_t slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    for (char &c : name) {
+      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                      c == '_' || c == '-' || c == '.';
+      if (!ok) c = '_';
+    }
+    if (!name.empty()) out->insert(name);
+  }
+  return true;
+}
+
+inline bool ReadHudTextHash(const uint8_t *base, uint32_t wanted_key, uint32_t *out_hash) {
+  *out_hash = 0u;
+  const uint32_t gui = U32Raw(base, 0x83496B08u);
+  if (!Plausible(gui)) return false;
+  const uint32_t manager = U32Raw(base, gui + 0x20u);
+  if (!Plausible(manager)) return false;
+  const uint32_t vector = U32Raw(base, manager + 0x20u);
+  if (!Plausible(vector)) return false;
+  const uint32_t begin = U32Raw(base, vector + 28u);
+  const uint32_t end = U32Raw(base, vector + 32u);
+  if (!Plausible(begin) || end <= begin || (end - begin) > 0x400u) return false;
+  constexpr uint32_t kTextRegistry = 6u;  // HUD text elements
+  if (((end - begin) / 4u) <= kTextRegistry) return false;
+  const uint32_t registry = U32Raw(base, begin + kTextRegistry * 4u);
+  if (!Plausible(registry)) return false;
+  const uint32_t head = U32Raw(base, registry + 8u);
+  if (!Plausible(head)) return false;
+  const uint32_t root = U32Raw(base, head + 4u);
+  if (!Plausible(root)) return false;
+  uint32_t stack[64];
+  uint32_t depth = 0;
+  stack[depth++] = root;
+  bool found = false;
+  while (depth > 0 && !found) {
+    const uint32_t node = stack[--depth];
+    if (!Plausible(node) || U8Raw(base, node + 21u) != 0u) continue;  // _Isnil
+    const uint32_t key = U32Raw(base, node + 12u);
+    const uint32_t record = U32Raw(base, node + 16u);
+    if (key == wanted_key && Plausible(record)) {
+      const uint32_t elements = U32Raw(base, record + 4u);
+      const uint32_t elements_end = U32Raw(base, record + 8u);
+      if (Plausible(elements) && elements_end > elements) {
+        const uint32_t element = U32Raw(base, elements);
+        if (Plausible(element)) {
+          *out_hash = HashWideStringHandle(base, element + 0x10u);
+          found = true;
+          break;
+        }
+      }
+    }
+    if (depth + 2u <= 64u) {
+      stack[depth++] = U32Raw(base, node + 0u);
+      stack[depth++] = U32Raw(base, node + 8u);
+    }
+  }
+  return found;
+}
+
 inline uint32_t CameraManager(const uint8_t *base) {
   const uint32_t record = PlayerRecord(base, 1u);
   if (!Plausible(record)) return 0u;
@@ -290,7 +717,9 @@ inline StateSample Sample(const uint8_t *base) {
     if (!HeroPlacement(base, hero, &pos, &facing)) continue;
     s.hero_pos = pos;
     s.hero_facing = facing;
+    s.hero_entity = hero;
     s.valid = true;
+    ReadHeroStats(base, hero, &s);
     break;
   }
 
@@ -387,7 +816,27 @@ inline void WriteTick(std::FILE *f, uint32_t rel_tick, const StateSample &s) {
   line += ",\"fwd\":"; AppendVec(line, s.cam_fwd);
   line += ",\"up\":"; AppendVec(line, s.cam_up);
   line += ",\"fov\":"; AppendFloat(line, s.cam_fov);
-  line += "},\"world\":{\"time\":"; AppendFloat(line, s.world_time);
+  line += "}";
+  if (s.stats_valid) {
+    line += ",\"stats\":{";
+    bool first = true;
+    auto key = [&line, &first](const char *k) {
+      if (!first) line += ',';
+      first = false;
+      line += '"';
+      line += k;
+      line += "\":";
+    };
+    if (s.has_money) { key("money"); line += std::to_string(s.money); }
+    if (s.has_health) {
+      key("health"); AppendFloat(line, s.health);
+      key("max_health"); AppendFloat(line, s.max_health);
+    }
+    if (s.has_renown) { key("renown"); line += std::to_string(s.renown); }
+    if (s.has_xp) { key("xp"); AppendFloat(line, s.xp); }
+    line += "}";
+  }
+  line += ",\"world\":{\"time\":"; AppendFloat(line, s.world_time);
   line += ",\"world_tick\":" + std::to_string(s.world_tick);
   line += ",\"game_tick\":" + std::to_string(s.game_tick);
   line += "}}\n";
@@ -395,8 +844,309 @@ inline void WriteTick(std::FILE *f, uint32_t rel_tick, const StateSample &s) {
   std::fflush(f);
 }
 
+inline void EmitEvent(std::string &out, uint32_t tick, const char *kind, const std::string &id,
+                      const char *name, const std::string &value_json, const std::string &data_json) {
+  out += "{\"type\":\"event\",\"tick\":";
+  out += std::to_string(tick);
+  out += ",\"t\":";
+  AppendFloat(out, static_cast<float>(tick) / 15.0f);
+  out += ",\"kind\":";
+  AppendJsonString(out, kind);
+  out += ",\"id\":";
+  AppendJsonString(out, id);
+  out += ",\"name\":";
+  AppendJsonString(out, name);
+  out += ",\"value\":";
+  out += value_json;
+  out += ",\"data\":";
+  out += data_json;
+  out += "}\n";
+}
+
+inline std::string Quoted(const std::string &s) {
+  std::string out;
+  AppendJsonString(out, s);
+  return out;
+}
+
+inline int64_t Cents(float v) { return static_cast<int64_t>(std::llround(static_cast<double>(v) * 100.0)); }
+inline int64_t Tenths(float v) { return static_cast<int64_t>(std::llround(static_cast<double>(v) * 10.0)); }
+
+struct EventState {
+  bool initialized = false;
+  bool have_money = false;
+  int32_t money = 0;
+  bool have_health = false;
+  int64_t health_c = 0, max_health_c = 0;
+  bool have_renown = false;
+  int32_t renown = 0;
+  bool have_xp = false;
+  int64_t xp_10 = 0;
+  bool have_inv = false;
+  std::map<uint32_t, uint32_t> inv;
+  bool have_quests = false;
+  std::map<uint32_t, QuestSnap> quests;
+  bool have_ui = false;
+  std::set<std::string> ui;
+  bool have_topbox = false;
+  TopBoxSnap topbox;
+  bool have_subtitle = false;
+  uint32_t subtitle_hash = 0;
+};
+
+inline std::string QuestData(const QuestSnap &q) {
+  std::string d = "{\"record\":\"" + Hex8(q.record) + "\",\"flags\":" + std::to_string(q.flags);
+  d += ",\"money\":" + std::to_string(q.reward_money);
+  d += ",\"renown\":" + std::to_string(q.reward_renown);
+  d += ",\"objective\":" + std::to_string(q.objective_param);
+  char days[32];
+  std::snprintf(days, sizeof(days), "%.2f", static_cast<double>(q.days_remaining));
+  d += ",\"days\":";
+  d += days;
+  d += ",\"tasks\":" + std::to_string(q.tasks);
+  d += ",\"task\":\"" + Hex8(q.task_hash) + "\",\"done\":";
+  d += q.task_done ? "true" : "false";
+  d += "}";
+  return d;
+}
+
+inline std::string TopBoxData(const TopBoxSnap &t) {
+  std::string d = "{\"class\":" + std::to_string(t.cls);
+  d += ",\"title\":\"" + Hex8(t.title_hash) + "\"";
+  d += ",\"body2\":\"" + Hex8(t.body2) + "\"";
+  d += ",\"body3\":\"" + Hex8(t.body3) + "\"";
+  d += ",\"show_a\":";
+  d += t.show_a ? "true" : "false";
+  d += ",\"hold_a\":";
+  d += t.hold_a ? "true" : "false";
+  d += ",\"show_y\":";
+  d += t.show_y ? "true" : "false";
+  d += ",\"hold_y\":";
+  d += t.hold_y ? "true" : "false";
+  d += "}";
+  return d;
+}
+
+inline std::string TopBoxId(const TopBoxSnap &t) {
+  return t.title_hash != 0u ? ("text:" + Hex8(t.title_hash)) : ("box:" + Hex8(t.record_hash));
+}
+
+inline std::string TopBoxValue(const TopBoxSnap &t) {
+  if (t.body == 0u) return "null";
+  return Quoted((t.cls == 3u ? "literal:" : "text:") + Hex8(t.body));
+}
+
+// Snapshot the event sources, diff against the previous tick and append ordered event lines.
+// Order inside a tick is fixed: money, stats, inventory, quests, UI screens, subtitle, TopBox.
+inline void CollectEvents(const uint8_t *base, const StateSample &s, uint32_t tick, EventState *st,
+                          std::string *out, bool debug) {
+  InventorySnap inv;
+  const bool inv_ok = ReadInventory(base, s.hero_entity, &inv);
+  std::map<uint32_t, QuestSnap> quests;
+  const bool quests_ok = ReadQuests(base, s.hero_entity, &quests);
+  std::set<std::string> ui;
+  const bool ui_ok = ReadUiScreens(base, &ui);
+  const TopBoxSnap top = ReadTopBox(base);
+  uint32_t subtitle_hash = 0;
+  const bool subtitle_ok = ReadHudTextHash(base, Fnv1String("Subtitles"), &subtitle_hash);
+
+  if (!st->initialized) {
+    st->initialized = true;
+    if (s.has_money) { st->have_money = true; st->money = s.money; }
+    if (s.has_health) {
+      st->have_health = true;
+      st->health_c = Cents(s.health);
+      st->max_health_c = Cents(s.max_health);
+    }
+    if (s.has_renown) { st->have_renown = true; st->renown = s.renown; }
+    if (s.has_xp) { st->have_xp = true; st->xp_10 = Tenths(s.xp); }
+    if (inv_ok) { st->have_inv = true; st->inv = inv.counts; }
+    if (quests_ok) { st->have_quests = true; st->quests = quests; }
+    if (ui_ok) { st->have_ui = true; st->ui = ui; }
+    st->have_topbox = true;
+    st->topbox = top;
+    if (subtitle_ok) { st->have_subtitle = true; st->subtitle_hash = subtitle_hash; }
+    if (debug) {
+      std::string dbg = "[gameplay-trace] baseline hero=" + Hex8(s.hero_entity);
+      if (s.has_money) dbg += " money=" + std::to_string(s.money);
+      if (s.has_health) {
+        char hb[64];
+        std::snprintf(hb, sizeof(hb), " health=%.2f/%.2f", static_cast<double>(s.health),
+                      static_cast<double>(s.max_health));
+        dbg += hb;
+      }
+      if (s.has_renown) dbg += " renown=" + std::to_string(s.renown);
+      if (s.has_xp) {
+        char xb[40];
+        std::snprintf(xb, sizeof(xb), " xp=%.1f", static_cast<double>(s.xp));
+        dbg += xb;
+      }
+      dbg += " inv=" + std::to_string(inv.counts.size()) +
+             (inv_ok ? "" : "(unreadable)");
+      dbg += " quests=" + std::to_string(quests.size()) + (quests_ok ? "" : "(unreadable)");
+      for (const auto &kv : quests) {
+        dbg += " [q=" + Hex8(kv.first) + ",flags=" + std::to_string(kv.second.flags) +
+               ",tasks=" + std::to_string(kv.second.tasks) + ",task=" + Hex8(kv.second.task_hash) + "]";
+      }
+      dbg += " ui=";
+      for (const auto &name : ui) dbg += name + ",";
+      dbg += " topbox=";
+      if (top.present) {
+        dbg += "present:title=" + Hex8(top.title_hash) + ",cls=" + std::to_string(top.cls) +
+               ",body=" + Hex8(top.body) + ",body2=" + Hex8(top.body2) + ",showA=" +
+               (top.show_a ? "1" : "0") + ",holdA=" + (top.hold_a ? "1" : "0");
+      } else {
+        dbg += "absent";
+      }
+      dbg += " subtitle=" + Hex8(subtitle_hash) + (subtitle_ok ? "" : "(unreadable)");
+      dbg += "\n";
+      std::fputs(dbg.c_str(), stderr);
+    }
+    return;
+  }
+
+  if (s.has_money) {
+    if (st->have_money && s.money != st->money) {
+      const int32_t delta = s.money - st->money;
+      EmitEvent(*out, tick, "money", "hero", "changed", std::to_string(s.money),
+                "{\"delta\":" + std::to_string(delta) + "}");
+    }
+    st->have_money = true;
+    st->money = s.money;
+  }
+  if (s.has_health) {
+    const int64_t hc = Cents(s.health), mc = Cents(s.max_health);
+    char buf[32];
+    if (st->have_health && hc != st->health_c) {
+      std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(s.health));
+      EmitEvent(*out, tick, "stat", "hero", "health", buf, "{}");
+    }
+    if (st->have_health && mc != st->max_health_c) {
+      std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(s.max_health));
+      EmitEvent(*out, tick, "stat", "hero", "max_health", buf, "{}");
+    }
+    st->have_health = true;
+    st->health_c = hc;
+    st->max_health_c = mc;
+  }
+  if (s.has_renown) {
+    if (st->have_renown && s.renown != st->renown) {
+      EmitEvent(*out, tick, "stat", "hero", "renown", std::to_string(s.renown), "{}");
+    }
+    st->have_renown = true;
+    st->renown = s.renown;
+  }
+  if (s.has_xp) {
+    const int64_t x10 = Tenths(s.xp);
+    if (st->have_xp && x10 != st->xp_10) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(s.xp));
+      EmitEvent(*out, tick, "stat", "hero", "xp", buf, "{}");
+    }
+    st->have_xp = true;
+    st->xp_10 = x10;
+  }
+
+  if (inv_ok) {
+    if (!st->have_inv) {
+      st->have_inv = true;
+      st->inv = inv.counts;
+    } else {
+      std::set<uint32_t> ids;
+      for (const auto &kv : st->inv) ids.insert(kv.first);
+      for (const auto &kv : inv.counts) ids.insert(kv.first);
+      for (const uint32_t id : ids) {
+        const uint32_t before = st->inv.count(id) ? st->inv[id] : 0u;
+        const uint32_t after = inv.counts.count(id) ? inv.counts[id] : 0u;
+        if (after == before) continue;
+        const char *name = after > before ? "add" : "remove";
+        const int64_t delta = static_cast<int64_t>(after) - static_cast<int64_t>(before);
+        EmitEvent(*out, tick, "inventory", "item:" + Hex8(id), name, std::to_string(after),
+                  "{\"delta\":" + std::to_string(delta) + "}");
+      }
+      st->inv = inv.counts;
+    }
+  }
+
+  if (quests_ok) {
+    if (!st->have_quests) {
+      st->have_quests = true;
+      st->quests = quests;
+    } else {
+      for (const auto &kv : quests) {
+        const QuestSnap &q = kv.second;
+        const std::string id = "quest:" + Hex8(kv.first);
+        auto it = st->quests.find(kv.first);
+        if (it == st->quests.end()) {
+          EmitEvent(*out, tick, "quest", id, "accept", "null", QuestData(q));
+          if ((q.flags & 2u) != 0u) EmitEvent(*out, tick, "quest", id, "complete", "null", QuestData(q));
+          if ((q.flags & 4u) != 0u) EmitEvent(*out, tick, "quest", id, "fail", "null", QuestData(q));
+        } else {
+          const QuestSnap &prev = it->second;
+          if ((q.flags & 2u) != 0u && (prev.flags & 2u) == 0u)
+            EmitEvent(*out, tick, "quest", id, "complete", "null", QuestData(q));
+          if ((q.flags & 4u) != 0u && (prev.flags & 4u) == 0u)
+            EmitEvent(*out, tick, "quest", id, "fail", "null", QuestData(q));
+          if (q.task_hash != prev.task_hash || q.tasks != prev.tasks ||
+              q.objective_param != prev.objective_param || q.task_done != prev.task_done)
+            EmitEvent(*out, tick, "quest", id, "objective", Quoted("task:" + Hex8(q.task_hash)),
+                      QuestData(q));
+        }
+      }
+      st->quests = quests;
+    }
+  }
+
+  if (ui_ok) {
+    if (!st->have_ui) {
+      st->have_ui = true;
+      st->ui = ui;
+    } else {
+      for (const auto &name : ui) {
+        if (!st->ui.count(name))
+          EmitEvent(*out, tick, "ui", "screen:" + name, "open", "null", "{}");
+      }
+      for (const auto &name : st->ui) {
+        if (!ui.count(name))
+          EmitEvent(*out, tick, "ui", "screen:" + name, "close", "null", "{}");
+      }
+      st->ui = ui;
+    }
+  }
+
+  if (subtitle_ok) {
+    if (!st->have_subtitle) {
+      st->have_subtitle = true;
+      st->subtitle_hash = subtitle_hash;
+    } else if (subtitle_hash != st->subtitle_hash) {
+      EmitEvent(*out, tick, "ui", "hud:subtitles", "update",
+                subtitle_hash != 0u ? Quoted("text:" + Hex8(subtitle_hash)) : "null", "{}");
+      st->subtitle_hash = subtitle_hash;
+    }
+  }
+
+  if (!st->have_topbox) {
+    st->have_topbox = true;
+    st->topbox = top;
+  } else if (!st->topbox.SameContent(top)) {
+    const TopBoxSnap prev = st->topbox;
+    if (prev.present && top.present &&
+        (prev.title_hash != top.title_hash || prev.record_hash != top.record_hash)) {
+      EmitEvent(*out, tick, "dialogue", TopBoxId(prev), "end", "null", "{}");
+      EmitEvent(*out, tick, "dialogue", TopBoxId(top), "start", TopBoxValue(top), TopBoxData(top));
+    } else if (top.present) {
+      EmitEvent(*out, tick, "dialogue", TopBoxId(top), prev.present ? "line" : "start",
+                TopBoxValue(top), TopBoxData(top));
+    } else if (prev.present) {
+      EmitEvent(*out, tick, "dialogue", TopBoxId(prev), "end", "null", "{}");
+    }
+    st->topbox = top;
+  }
+}
+
 struct Recorder {
   std::atomic<bool> running{false};
+  bool debug = false;
   std::thread thread;
   std::FILE *file = nullptr;
   std::string path;
@@ -412,7 +1162,18 @@ struct Recorder {
     Vec3 last_facing{};
     uint32_t prev_tick = 0;
     bool have_prev = false;
+    EventState events;
+    const char *arm = std::getenv("FABLE2_GAMEPLAY_TRACE_ARM");
+    const char *arm_note = (arm != nullptr && *arm != 0) ? arm : nullptr;
     while (running.load(std::memory_order_relaxed)) {
+      if (arm_note != nullptr) {
+        std::FILE *probe = std::fopen(arm_note, "rb");
+        if (probe == nullptr) {
+          std::this_thread::sleep_for(5ms);
+          continue;
+        }
+        std::fclose(probe);
+      }
       auto *memory = rex::system::kernel_memory();
       const uint8_t *base = memory != nullptr ? memory->virtual_membase() : nullptr;
       if (base == nullptr) {
@@ -463,6 +1224,9 @@ struct Recorder {
           }
           out.hero_facing = last_facing;
           if (out.hero_facing.x == 0.0f && out.hero_facing.z == 0.0f) out.hero_facing = s.hero_facing;
+          std::string event_lines;
+          CollectEvents(base, s, emitted, &events, &event_lines, debug);
+          if (!event_lines.empty()) std::fputs(event_lines.c_str(), file);
           WriteTick(file, emitted, out);
           ++emitted;
           if (max_ticks != 0 && emitted >= max_ticks) running.store(false);
@@ -494,6 +1258,11 @@ inline void Start() {
     r.max_ticks = 0;
   }
   r.emitted = 0;
+  if (const char *dbg = std::getenv("FABLE2_GAMEPLAY_DEBUG")) {
+    r.debug = (*dbg != 0 && *dbg != '0');
+  } else {
+    r.debug = false;
+  }
   r.running.store(true);
   r.thread = std::thread([&r] { r.Loop(); });
 }
